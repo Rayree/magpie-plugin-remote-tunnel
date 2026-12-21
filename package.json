@@ -1,0 +1,12 @@
+{
+  "name": "magpie-plugin-remote-tunnel",
+  "version": "0.1.0",
+  "description": "Expose a Magpie gateway through a managed Cloudflare Quick Tunnel",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "proxy-server.mjs", "plugin/", "third_party/cloudflared/LICENSE", "test/", "README.md", "LICENSE"],
+  "keywords": ["magpie", "magpie-plugin", "remote", "tunnel", "cloudflare"],
+  "license": "MIT",
+  "scripts": {"test":"node --test test/*.test.mjs"},
+  "magpie": {"name":"Magpie 远程透传","summary":{"en":"Expose this Magpie gateway through a Cloudflare Quick Tunnel with an isolated remote API key.","zh":"通过 Cloudflare Quick Tunnel 暴露本机 Magpie 模型接口，远端使用独立透传 Key 调用。"}}
+}
