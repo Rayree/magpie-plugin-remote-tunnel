@@ -8,9 +8,9 @@
   ]);
   let port = DEFAULT_PORT;
   let service = null;
-  try { await wait(window.magpie?.ready); } catch {}
+  try { await wait(window.magpie?.ready, 5000); } catch {}
   try {
-    const options = await wait(window.magpie?.options?.get?.());
+    const options = await wait(window.magpie?.options?.get?.(), 5000);
     const candidate = Number(options?.port);
     if (Number.isInteger(candidate) && candidate > 0 && candidate < 65536) port = candidate;
   } catch {}
