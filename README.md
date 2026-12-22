@@ -8,7 +8,7 @@
 	magpie plugin add ./magpie-plugin-remote-tunnel
 	magpie plugin login magpie-remote-tunnel
 
-确认提示中输入 ENABLE 后，插件会验证本机 Magpie 的 LAN API，启动本机回环鉴权代理，再启动 Cloudflare Quick Tunnel。插件按 9router 当前上游 `decolua/9router` 的实现使用 6 位短 ID，POST `https://abc-tunnel.us/api/tunnel/register` 注册临时地址，并通过 `https://r{shortId}.abc-tunnel.us/v1/models` 验证远程模型接口。
+确认提示中输入 ENABLE 后，插件会验证本机 Magpie 的 LAN API，启动本机回环鉴权代理，再启动 Cloudflare Quick Tunnel。插件按 9router 当前上游 `decolua/9router` 的实现使用 6 位短 ID，POST `https://abc-tunnel.us/api/tunnel/register` 注册临时地址。注册成功后立即完成登录，短地址的 Cloudflare 路由传播在后台继续进行，避免传播延迟让 Magpie 的登录请求一直转圈。
 
 Cloudflare Quick Tunnel 是临时入口，可能因重启或网络变化换 URL。插件会定期读取 Cloudflared 日志并在地址变化时重新注册短地址。当前宿主仍运行时，账号用量卡上的操作可显示连接信息或关闭隧道。若 Magpie 命令重启了插件宿主，首次模型请求或用量读取会根据受限状态文件重新验证 Cloudflared 和本机代理进程。
 

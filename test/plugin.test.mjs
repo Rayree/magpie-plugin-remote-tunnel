@@ -363,6 +363,46 @@ test("starts and verifies a simulated tunnel without exposing its key through it
   }
 })
 
+test("completes enable after Worker registration without waiting for short-host propagation", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-async-enable-"))
+  const process = new EventEmitter()
+  process.pid = 93431
+  process.exitCode = null
+  process.signalCode = null
+  process.kill = () => { process.exitCode = 0; process.emit("exit", 0); return true }
+  process.unref = () => {}
+  let registered
+  const tunnelOptions = {
+    dataDir,
+    gatewayPort: 3452,
+    gatewayKey: "gateway-key-test",
+    remoteKey: "remote-test-key",
+    workerURL: "https://abc-tunnel.us",
+  }
+  const dependencies = {
+    spawn: () => process,
+    resolveCloudflared: async () => "/fake/cloudflared",
+    readLog: async () => "Registered tunnel connection https://silver-fern.trycloudflare.com",
+    startProxy: async () => ({
+      child: { pid: 93430, exitCode: null, signalCode: null, kill() { this.exitCode = 0 } },
+      pid: 93430,
+      port: 4201,
+      configPath: path.join(dataDir, "proxy.json"),
+      remoteKey: "remote-test-key",
+    }),
+    registerTunnel: async (shortId, url) => { registered = { shortId, url } },
+  }
+  try {
+    const tunnel = await _internal.createTunnel("async-enable", { port: 3452, key: "gateway-key-test", modelCount: 1 }, tunnelOptions, dependencies)
+    assert.deepEqual(registered, { shortId: tunnel.shortId, url: "https://silver-fern.trycloudflare.com" })
+    assert.equal(tunnel.publicURL, "https://r" + tunnel.shortId + ".abc-tunnel.us")
+    assert.equal(JSON.parse(await readFile(path.join(dataDir, "remote-tunnel", "state.json"))).enabled, true)
+    await _internal.stopTunnel("async-enable", { persist: false })
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test("cleans up a proxy if tunnel startup fails before cloudflared exists", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-fail-start-"))
   let killed = false

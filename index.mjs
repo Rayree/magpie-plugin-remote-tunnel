@@ -517,7 +517,14 @@ async function createTunnel(instanceId, gateway, options = {}, dependencies = {}
     const state = await readState(options, dependencies.readFile || readFile)
     const shortId = state?.shortId || createShortId(dependencies.randomInt || randomInt)
     const tunnel = await startTunnelProcess(instanceId, gateway, proxy, shortId, options, dependencies)
-    await waitForTunnel(tunnel, options, dependencies)
+    const workerURL = configuredWorkerURL(options)
+    const publicURL = shortPublicURL(shortId, workerURL)
+    if (!publicURL) throw new Error("9router Tunnel Worker 没有可用的公开短地址域名。")
+    await (dependencies.registerTunnel
+      ? dependencies.registerTunnel(shortId, tunnel.url, options)
+      : registerTunnelURL(shortId, tunnel.url, options, dependencies))
+    tunnel.publicURL = publicURL
+    tunnel.workerURL = workerURL
     await writeState(options, {
       enabled: true,
       url: tunnel.url,
@@ -529,8 +536,15 @@ async function createTunnel(instanceId, gateway, options = {}, dependencies = {}
       proxyPid: proxy.child.pid,
       proxyPort: proxy.port,
       proxyConfigPath: proxy.configPath,
-      workerURL: configuredWorkerURL(options),
+      workerURL,
     }, dependencies)
+    // A newly registered 9router short hostname can return Cloudflare 530
+    // while its route propagates. Do not hold Magpie's sign-in request on
+    // that external propagation. Tests and embedded hosts can still ask
+    // for the old synchronous verification explicitly.
+    if (options.verifyPublicURL === true || dependencies.verifyPublicURL) {
+      await waitForTunnel(tunnel, options, dependencies)
+    }
     return tunnel
   } catch (error) {
     const tunnel = tunnels.get(instanceId)
@@ -689,38 +703,14 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
   const remoteKey = await readRemoteKey(options, dependencies)
   if (!remoteKey) return null
   try {
-    let models
-    try {
-      const publicURL = shortPublicURL(state.shortId, configuredWorkerURL(options))
-      if (!publicURL) return null
-      models = dependencies.verifyPublicURL
-        ? await dependencies.verifyPublicURL(publicURL, remoteKey)
-        : await fetchModels(publicURL + "/v1", remoteKey, dependencies.fetch || fetch)
-    } catch (error) {
-      if (error?.name === "AbortError" || error?.name === "TimeoutError") throw error
-      const logPath = path.join(resolveDataDirectory(options), "remote-tunnel", "cloudflared.log")
-      const storedURL = state.workerURL || configuredWorkerURL(options)
-      const latestPublicURL = shortPublicURL(state.shortId, configuredWorkerURL(options))
-      const storedPublicURL = shortPublicURL(state.shortId, storedURL)
-      if (!latestPublicURL) return null
-      if (latestPublicURL === storedPublicURL) {
-        const logs = await (dependencies.readLog || (file => readFile(file, "utf8")))(logPath)
-        const latestURL = tunnelURLFromOutput(logs)
-        if (!latestURL || latestURL === url) throw error
-        if (dependencies.registerTunnel) await dependencies.registerTunnel(state.shortId, latestURL, options)
-        else await registerTunnelURL(state.shortId, latestURL, options, dependencies)
-        url = latestURL
-      } else if (dependencies.registerTunnel) {
-        await dependencies.registerTunnel(state.shortId, url, options)
-      } else {
-        await registerTunnelURL(state.shortId, url, options, dependencies)
-      }
-      models = dependencies.verifyPublicURL
-        ? await dependencies.verifyPublicURL(latestPublicURL, remoteKey)
-        : await fetchModels(latestPublicURL + "/v1", remoteKey, dependencies.fetch || fetch)
-      await writeState(options, { ...state, enabled: true, url, workerURL: configuredWorkerURL(options) }, dependencies)
+    const publicURL = shortPublicURL(state.shortId, configuredWorkerURL(options))
+    if (!publicURL) return null
+    const storedWorkerURL = state.workerURL || configuredWorkerURL(options)
+    if (storedWorkerURL !== configuredWorkerURL(options)) {
+      if (dependencies.registerTunnel) await dependencies.registerTunnel(state.shortId, url, options)
+      else await registerTunnelURL(state.shortId, url, options, dependencies)
+      await writeState(options, { ...state, enabled: true, workerURL: configuredWorkerURL(options) }, dependencies)
     }
-    if (!models.length) return null
     const proxy = {
       child: { pid: state.proxyPid, exitCode: null },
       pid: state.proxyPid,
@@ -736,7 +726,7 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
       port: state.port,
       gatewayPort: gateway.port,
       key: remoteKey,
-      modelCount: models.length,
+      modelCount: gateway.modelCount,
       configPath: state.configPath,
       url,
       publicURL: shortPublicURL(state.shortId, configuredWorkerURL(options)),
