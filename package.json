@@ -1,7 +1,11 @@
 {
   "name": "magpie-plugin-remote-tunnel",
-  "version": "0.2.2",
-  "description": "Add a Magpie page for managing a Cloudflare Quick Tunnel gateway",
+  "version": "0.2.3",
+  "description": "Manage remote access to a Magpie model gateway through a Cloudflare Quick Tunnel",
+  "author": {"name": "Rayree", "url": "https://github.com/Rayree"},
+  "homepage": "https://github.com/Rayree/magpie-plugin-remote-tunnel#readme",
+  "repository": {"type": "git", "url": "https://github.com/Rayree/magpie-plugin-remote-tunnel.git"},
+  "bugs": {"url": "https://github.com/Rayree/magpie-plugin-remote-tunnel/issues"},
   "type": "module",
   "main": "./entry.mjs",
   "files": ["index.mjs", "entry.mjs", "server.mjs", "proxy-server.mjs", "plugin/", "page/", "ui/", "third_party/cloudflared/LICENSE", "test/", "README.md", "LICENSE"],
@@ -10,7 +14,7 @@
   "scripts": {"test":"node --test test/*.test.mjs"},
   "magpie": {
     "name":"Magpie 远程透传",
-    "summary":{"en":"Manage a Cloudflare Quick Tunnel for this Magpie gateway from a dedicated page.","zh":"在独立页面中管理 Magpie 的 Cloudflare Quick Tunnel 远程透传。"},
+    "summary":{"en":"Expose this Magpie model gateway through a Cloudflare Quick Tunnel. Manage the tunnel on a dedicated page and connect with a separate remote API key.","zh":"通过 Cloudflare Quick Tunnel 远程连接这台 Magpie 的模型接口。在独立页面管理隧道，并使用单独的透传 Key 连接客户端。"},
     "page": {
       "title":"Remote Tunnel",
       "titles":{"zh":"远程透传","zh-TW":"遠程透傳"},

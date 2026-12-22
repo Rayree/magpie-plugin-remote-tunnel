@@ -10,8 +10,12 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.equal(plugin.id, "magpie-remote-tunnel")
   assert.equal(typeof plugin.server, "function")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
+  assert.equal(pkg.version, "0.2.3")
   assert.equal(pkg.main, "./entry.mjs")
   assert.ok(pkg.keywords.includes("magpie-page"))
+  assert.equal(pkg.repository.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel.git")
+  assert.equal(pkg.bugs.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel/issues")
+  assert.match(pkg.magpie.summary.zh, /远程连接.*模型接口/)
   assert.equal(pkg.magpie.page.file, "page/index.html")
   assert.equal(pkg.magpie.page.service.option, "port")
 })
@@ -23,6 +27,7 @@ test("control page protects its status API with a private per-run token", async 
   try {
     const root = await fetch("http://127.0.0.1:" + port + "/")
     assert.equal(root.status, 200)
+    assert.match(root.headers.get("content-security-policy"), new RegExp("connect-src 'self' http://127\\.0\\.0\\.1:" + port))
     const html = await root.text()
     const token = html.match(/data-magpie-remote-token="([^"]+)"/)?.[1] || ""
     assert.equal(typeof token, "string")
