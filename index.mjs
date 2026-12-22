@@ -23,6 +23,10 @@ const enablePromises = new Map()
 const remoteKeyPromises = new Map()
 const stateWritePromises = new Map()
 
+function instanceIdFor(options = {}) {
+  return options.instanceId || createHash("sha256").update(resolveConfigDirectory(options)).digest("hex").slice(0, 16)
+}
+
 function resolvePort(options = {}, env = process.env) {
   const configured = Number(options.gatewayPort || env.MAGPIE_PORT || env.MAGPIE_ADDR?.split(":").at(-1))
   return Number.isInteger(configured) && configured > 0 && configured < 65536 ? configured : DEFAULT_PORT
@@ -443,10 +447,10 @@ function startTunnelProcess(instanceId, gateway, proxy, shortId, options = {}, d
     await mkdir(logDirectory, { recursive: true, mode: 0o700 })
     await chmod(logDirectory, 0o700)
     const configPath = path.join(logDirectory, "cloudflared.yml")
-    await writeFile(configPath, "# Magpie Remote Quick Tunnel\n", { mode: 0o600 })
+    await writeFile(configPath, "tunnel: {}\n", { mode: 0o600 })
     await chmod(configPath, 0o600)
     const logPath = path.join(logDirectory, "cloudflared.log")
-    const logDescriptor = openSync(logPath, "a", 0o600)
+    const logDescriptor = openSync(logPath, "w", 0o600)
     let child
     try {
       await chmod(logPath, 0o600)
@@ -751,6 +755,21 @@ async function enableTunnel(instanceId, options = {}, dependencies = {}) {
   return enabling
 }
 
+async function disableTunnel(instanceId, options = {}, dependencies = {}) {
+  const tunnel = await resumeTunnel(instanceId, options, dependencies)
+  if (tunnel) {
+    await stopTunnel(instanceId, { dependencies })
+    return
+  }
+  const state = await readState(options, dependencies.readFile || readFile)
+  if (state?.pid && state.port) await terminateOwnedPid(state.pid, state.port, dependencies)
+  if (state?.proxyPid && state.proxyConfigPath) {
+    await terminateOwnedProxy(state.proxyPid, state.proxyConfigPath, dependencies)
+    await removeProxyConfig(state.proxyConfigPath, dependencies)
+  }
+  await writeState(options, { enabled: false, shortId: state?.shortId, workerURL: state?.workerURL || configuredWorkerURL(options) }, dependencies)
+}
+
 async function performEnableTunnel(instanceId, options = {}, dependencies = {}) {
   const resumed = await resumeTunnel(instanceId, options, dependencies)
   if (resumed) return resumed
@@ -781,7 +800,7 @@ function connectionInfo(tunnel) {
 }
 
 async function RemoteTunnelPlugin(input, options = {}) {
-  const instanceId = options.instanceId || createHash("sha256").update(resolveConfigDirectory(options)).digest("hex").slice(0, 16)
+  const instanceId = instanceIdFor(options)
   const controlKey = options.controlKey || createHash("sha256").update("magpie-remote-tunnel:" + instanceId).digest("hex")
   const authorize = async (inputs = {}) => {
     if (inputs.confirm !== "ENABLE") return { type: "failed", error: "请输入 ENABLE 以确认启动公网隧道。" }
@@ -833,17 +852,7 @@ async function RemoteTunnelPlugin(input, options = {}) {
           return { message: "Magpie 远程透传已启动。" }
         }
         if (id === "stop-tunnel") {
-          const tunnel = await resumeTunnel(instanceId, options)
-          if (tunnel) await stopTunnel(instanceId)
-          else {
-            const state = await readState(options)
-            if (state?.pid && state.port) await terminateOwnedPid(state.pid, state.port)
-            if (state?.proxyPid && state.proxyConfigPath) {
-              await terminateOwnedProxy(state.proxyPid, state.proxyConfigPath)
-              await removeProxyConfig(state.proxyConfigPath)
-            }
-            await writeState(options, { enabled: false, shortId: state?.shortId, workerURL: state?.workerURL || configuredWorkerURL(options) })
-          }
+          await disableTunnel(instanceId, options)
           return { message: "Magpie 远程透传已关闭。" }
         }
         if (id !== "show-connection") throw new Error("未知的远程透传操作。")
@@ -854,6 +863,19 @@ async function RemoteTunnelPlugin(input, options = {}) {
     },
   }
 }
+
+// The current plugin is a page plugin. Keep the old callable export as a
+// compatibility surface for existing tests and older hosts, while exposing
+// the page service through the OpenCode v1 server entry that Magpie loads.
+async function RemoteTunnelServer(input, options = {}) {
+  const { startControlServer } = await import("./server.mjs")
+  return startControlServer(input, options)
+}
+
+RemoteTunnelPlugin.id = "magpie-remote-tunnel"
+RemoteTunnelPlugin.server = RemoteTunnelServer
+
+export { RemoteTunnelServer }
 
 function stopOwnedChildrenOnExit(activeTunnels = tunnels.values(), kill = process.kill) {
   for (const tunnel of activeTunnels) {
@@ -868,6 +890,7 @@ process.once("exit", () => stopOwnedChildrenOnExit())
 
 export const _internal = {
   resolvePort,
+  instanceIdFor,
   resolveConfigDirectory,
   normalizeGatewayKey,
   readGatewayKey,
@@ -903,6 +926,7 @@ export const _internal = {
   stopOwnedChildrenOnExit,
   resumeTunnel,
   enableTunnel,
+  disableTunnel,
   connectionInfo,
   stopTunnel,
 }

@@ -1,0 +1,110 @@
+(() => {
+  const token = window.__MAGPIE_REMOTE_TUNNEL_TOKEN__;
+  const headers = { "x-magpie-remote-token": token };
+  const phase = document.getElementById("phase");
+  const models = document.getElementById("models");
+  const url = document.getElementById("url");
+  const key = document.getElementById("key");
+  const keyRow = document.getElementById("keyRow");
+  const message = document.getElementById("message");
+  const start = document.getElementById("start");
+  const stop = document.getElementById("stop");
+  const show = document.getElementById("show");
+  const copy = document.getElementById("copy");
+  let connection = null;
+  let lastPhase = "";
+
+  const labels = { off: "未开启", starting: "启动中…", running: "运行中", stopping: "关闭中…", error: "启动失败" };
+
+  async function api(path, init = {}) {
+    const response = await fetch(path, { ...init, headers: { ...headers, ...(init.headers || {}) } });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || "HTTP " + response.status);
+    return body;
+  }
+
+  function render(state) {
+    const current = state.phase || "off";
+    phase.textContent = labels[current] || current;
+    models.textContent = state.modelCount ? state.modelCount + " 个" : "—";
+    url.textContent = state.url || "—";
+    start.disabled = current === "starting" || current === "running";
+    stop.disabled = current === "off" || current === "stopping" || current === "error";
+    copy.disabled = current !== "running";
+    if (current !== "running") {
+      connection = null;
+      keyRow.classList.add("hidden");
+      show.textContent = "显示 Key";
+    }
+    if (state.error) {
+      message.className = "error";
+      message.textContent = state.error;
+    } else if (current === "running") {
+      message.className = "success";
+      message.textContent = "远程入口已注册。短地址传播可能需要几秒，客户端可使用下方 URL 和 Key。";
+    } else if (current === "starting") {
+      message.className = "muted";
+      message.textContent = "正在检查本机网关并建立 Cloudflare Quick Tunnel…";
+    } else if (current === "stopping") {
+      message.className = "muted";
+      message.textContent = "正在关闭远程入口…";
+    } else {
+      message.className = "muted";
+      message.textContent = "新安装默认关闭。开启后，页面会显示远程客户端所需的 URL 和 Key。";
+    }
+    if (lastPhase !== current && current === "running") keyRow.classList.add("hidden");
+    lastPhase = current;
+  }
+
+  async function refresh() {
+    try { render(await api("/api/status")); }
+    catch (error) { message.className = "error"; message.textContent = error.message; }
+  }
+
+  async function loadConnection() {
+    connection = await api("/api/connection");
+    key.textContent = connection.key;
+    keyRow.classList.remove("hidden");
+    show.textContent = "隐藏 Key";
+    return connection;
+  }
+
+  start.addEventListener("click", async () => {
+    start.disabled = true;
+    try { await api("/api/start", { method: "POST" }); }
+    catch (error) { message.className = "error"; message.textContent = error.message; }
+    await refresh();
+  });
+
+  stop.addEventListener("click", async () => {
+    stop.disabled = true;
+    try { await api("/api/stop", { method: "POST" }); }
+    catch (error) { message.className = "error"; message.textContent = error.message; }
+    await refresh();
+  });
+
+  show.addEventListener("click", async () => {
+    if (!keyRow.classList.contains("hidden")) {
+      keyRow.classList.add("hidden");
+      show.textContent = "显示 Key";
+      return;
+    }
+    try { await loadConnection(); }
+    catch (error) { message.className = "error"; message.textContent = error.message; }
+  });
+
+  copy.addEventListener("click", async () => {
+    try {
+      const info = connection || await loadConnection();
+      await navigator.clipboard.writeText("URL=" + info.url + "\\nAPI Key=" + info.key);
+      message.className = "success";
+      message.textContent = "连接信息已复制。";
+    } catch {
+      message.className = "error";
+      message.textContent = "复制失败，请展开 Key 后手动复制。";
+    }
+  });
+
+  refresh();
+  setInterval(refresh, 2000);
+})();

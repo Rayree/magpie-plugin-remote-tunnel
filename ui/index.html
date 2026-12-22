@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Magpie 远程透传</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; padding: 28px; color: CanvasText; background: Canvas; }
+    main { max-width: 760px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .muted { color: GrayText; }
+    .card { margin-top: 18px; padding: 18px; border: 1px solid color-mix(in srgb, CanvasText 16%, transparent); border-radius: 12px; background: color-mix(in srgb, Canvas 94%, CanvasText 6%); }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 10px 0; }
+    .label { color: GrayText; }
+    .value { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    button { border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 7px; padding: 7px 12px; background: ButtonFace; color: ButtonText; cursor: pointer; }
+    button.primary { background: Highlight; color: HighlightText; border-color: Highlight; }
+    button:disabled { opacity: .55; cursor: default; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .error { color: #c62828; white-space: pre-wrap; }
+    .success { color: #16803c; }
+    .hidden { display: none; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Magpie 远程透传</h1>
+    <div class="muted">通过一个 URL 和独立 Key 连接这台 Magpie 的模型接口。</div>
+    <section class="card">
+      <div class="row"><span class="label">状态</span><strong id="phase">读取中…</strong></div>
+      <div class="row"><span class="label">模型</span><span id="models">—</span></div>
+      <div class="row"><span class="label">API URL</span><span class="value" id="url">—</span></div>
+      <div class="row hidden" id="keyRow"><span class="label">透传 Key</span><span class="value" id="key"></span></div>
+      <div class="actions">
+        <button class="primary" id="start">开启远程透传</button>
+        <button id="stop">关闭远程透传</button>
+        <button id="show">显示 Key</button>
+        <button id="copy" disabled>复制连接信息</button>
+      </div>
+      <p class="muted" id="message">新安装默认关闭。开启后，页面会显示远程客户端所需的 URL 和 Key。</p>
+    </section>
+  </main>
+  <script nonce="__MAGPIE_REMOTE_TUNNEL_NONCE__">window.__MAGPIE_REMOTE_TUNNEL_TOKEN__ = __MAGPIE_REMOTE_TUNNEL_VALUE__;</script>
+  <script src="app.js"></script>
+</body>
+</html>
