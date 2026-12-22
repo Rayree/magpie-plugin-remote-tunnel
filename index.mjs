@@ -447,7 +447,7 @@ function startTunnelProcess(instanceId, gateway, proxy, shortId, options = {}, d
     await mkdir(logDirectory, { recursive: true, mode: 0o700 })
     await chmod(logDirectory, 0o700)
     const configPath = path.join(logDirectory, "cloudflared.yml")
-    await writeFile(configPath, "tunnel: {}\n", { mode: 0o600 })
+    await writeFile(configPath, "originRequest: {}\n", { mode: 0o600 })
     await chmod(configPath, 0o600)
     const logPath = path.join(logDirectory, "cloudflared.log")
     const logDescriptor = openSync(logPath, "w", 0o600)

@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-remote-tunnel",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Add a Magpie page for managing a Cloudflare Quick Tunnel gateway",
   "type": "module",
   "main": "./entry.mjs",
