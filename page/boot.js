@@ -2,11 +2,15 @@
 // to the plugin service. magpie.service supplies a proxy URL for Magpie Web.
 (async () => {
   const DEFAULT_PORT = 3476;
+  const wait = (value, timeout = 800) => Promise.race([
+    Promise.resolve(value),
+    new Promise(resolve => setTimeout(() => resolve(undefined), timeout)),
+  ]);
   let port = DEFAULT_PORT;
   let service = null;
-  try { await window.magpie?.ready; } catch {}
+  try { await wait(window.magpie?.ready); } catch {}
   try {
-    const options = await window.magpie?.options?.get?.();
+    const options = await wait(window.magpie?.options?.get?.());
     const candidate = Number(options?.port);
     if (Number.isInteger(candidate) && candidate > 0 && candidate < 65536) port = candidate;
   } catch {}
