@@ -1,5 +1,5 @@
 (() => {
-  const token = window.__MAGPIE_REMOTE_TUNNEL_TOKEN__;
+  const token = document.body?.dataset?.magpieRemoteToken || window.__MAGPIE_REMOTE_TUNNEL_TOKEN__ || "";
   const headers = { "x-magpie-remote-token": token };
   const phase = document.getElementById("phase");
   const models = document.getElementById("models");

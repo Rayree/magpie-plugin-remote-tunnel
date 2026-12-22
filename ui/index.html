@@ -24,7 +24,7 @@
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
 </head>
-<body>
+<body data-magpie-remote-token="__MAGPIE_REMOTE_TUNNEL_VALUE__">
   <main>
     <h1>Magpie 远程透传</h1>
     <div class="muted">通过一个 URL 和独立 Key 连接这台 Magpie 的模型接口。</div>
@@ -42,7 +42,6 @@
       <p class="muted" id="message">新安装默认关闭。开启后，页面会显示远程客户端所需的 URL 和 Key。</p>
     </section>
   </main>
-  <script nonce="__MAGPIE_REMOTE_TUNNEL_NONCE__">window.__MAGPIE_REMOTE_TUNNEL_TOKEN__ = __MAGPIE_REMOTE_TUNNEL_VALUE__;</script>
   <script src="app.js"></script>
 </body>
 </html>

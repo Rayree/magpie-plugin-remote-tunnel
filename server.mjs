@@ -145,9 +145,7 @@ async function startPrevious(runtime) {
 
 async function pageHTML(token) {
   const html = (await readAsset("index.html")).toString()
-  return html
-    .replace("__MAGPIE_REMOTE_TUNNEL_VALUE__", JSON.stringify(token))
-    .replaceAll("__MAGPIE_REMOTE_TUNNEL_NONCE__", token)
+  return html.replaceAll("__MAGPIE_REMOTE_TUNNEL_VALUE__", token)
 }
 
 async function existingService(port) {

@@ -24,7 +24,7 @@ test("control page protects its status API with a private per-run token", async 
     const root = await fetch("http://127.0.0.1:" + port + "/")
     assert.equal(root.status, 200)
     const html = await root.text()
-    const token = JSON.parse(html.match(/window\.__MAGPIE_REMOTE_TUNNEL_TOKEN__ = ("[^"]+")/)?.[1] || "null")
+    const token = html.match(/data-magpie-remote-token="([^"]+)"/)?.[1] || ""
     assert.equal(typeof token, "string")
     assert.equal((await fetch("http://127.0.0.1:" + port + "/api/status")).status, 401)
     const response = await fetch("http://127.0.0.1:" + port + "/api/status", { headers: { "x-magpie-remote-token": token } })
