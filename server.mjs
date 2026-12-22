@@ -209,7 +209,9 @@ async function handle(runtime, request, response) {
     response.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
-      "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-" + runtime.token + "'; connect-src 'self'; style-src 'self' 'unsafe-inline'",
+      // The desktop page is framed from wails://localhost. WebKit does not
+      // treat a bare wildcard as allowing that custom scheme.
+      "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-" + runtime.token + "'; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors * wails:",
       "x-content-type-options": "nosniff",
     })
     response.end(await pageHTML(runtime.token))
