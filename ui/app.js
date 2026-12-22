@@ -16,11 +16,32 @@
 
   const labels = { off: "未开启", starting: "启动中…", running: "运行中", stopping: "关闭中…", error: "启动失败" };
 
-  async function api(path, init = {}) {
+  async function api(path, init = {}, retryWithFreshToken = true) {
     const response = await fetch(path, { ...init, headers: { ...headers, ...(init.headers || {}) } });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || "HTTP " + response.status);
+    if (!response.ok) {
+      if (response.status === 401 && retryWithFreshToken && await refreshToken()) {
+        return api(path, init, false);
+      }
+      const error = new Error(body.error || "HTTP " + response.status);
+      error.status = response.status;
+      throw error;
+    }
     return body;
+  }
+
+  async function refreshToken() {
+    try {
+      const response = await fetch("/", { cache: "no-store" });
+      if (!response.ok) return false;
+      const html = await response.text();
+      const token = html.match(/data-magpie-remote-token="([^"]+)"/)?.[1];
+      if (!token) return false;
+      headers["x-magpie-remote-token"] = token;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function render(state) {
@@ -56,9 +77,28 @@
     lastPhase = current;
   }
 
+  function renderUnavailable() {
+    phase.textContent = "控制服务不可用";
+    models.textContent = "—";
+    url.textContent = "—";
+    connection = null;
+    key.textContent = "";
+    keyRow.classList.add("hidden");
+    show.textContent = "显示 Key";
+    start.disabled = false;
+    stop.disabled = true;
+    copy.disabled = true;
+    message.className = "error";
+    message.textContent = "无法连接插件控制服务。请稍后重试，或重新打开插件页面。";
+    lastPhase = "unavailable";
+  }
+
   async function refresh() {
-    try { render(await api("/api/status")); }
-    catch (error) { message.className = "error"; message.textContent = error.message; }
+    try {
+      render(await api("/api/status"));
+    } catch {
+      renderUnavailable();
+    }
   }
 
   async function loadConnection() {

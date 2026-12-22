@@ -20,6 +20,8 @@
     .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
     .error { color: #c62828; white-space: pre-wrap; }
     .success { color: #16803c; }
+    .intro { margin: 8px 0 0; }
+    .intro a { color: LinkText; }
     .hidden { display: none; }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
@@ -28,6 +30,7 @@
   <main>
     <h1>Magpie 远程透传</h1>
     <div class="muted">通过一个 URL 和独立 Key 连接这台 Magpie 的模型接口。</div>
+    <p class="intro"><a href="https://github.com/Rayree/magpie-plugin-remote-tunnel#readme" target="_blank" rel="noreferrer">插件介绍与使用说明</a></p>
     <section class="card">
       <div class="row"><span class="label">状态</span><strong id="phase">读取中…</strong></div>
       <div class="row"><span class="label">模型</span><span id="models">—</span></div>
@@ -42,6 +45,6 @@
       <p class="muted" id="message">新安装默认关闭。开启后，页面会显示远程客户端所需的 URL 和 Key。</p>
     </section>
   </main>
-  <script src="app.js"></script>
+  <script src="app.js" nonce="__MAGPIE_REMOTE_TUNNEL_VALUE__"></script>
 </body>
 </html>

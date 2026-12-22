@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import vm from "node:vm"
 import plugin from "../entry.mjs"
 import { startControlServer } from "../server.mjs"
 
@@ -10,7 +11,7 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.equal(plugin.id, "magpie-remote-tunnel")
   assert.equal(typeof plugin.server, "function")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.version, "0.2.3")
+  assert.equal(pkg.version, "0.2.4")
   assert.equal(pkg.main, "./entry.mjs")
   assert.ok(pkg.keywords.includes("magpie-page"))
   assert.equal(pkg.repository.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel.git")
@@ -18,6 +19,73 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.match(pkg.magpie.summary.zh, /远程连接.*模型接口/)
   assert.equal(pkg.magpie.page.file, "page/index.html")
   assert.equal(pkg.magpie.page.service.option, "port")
+})
+
+test("control page links its introduction and replaces the loading label when its service is unreachable", async () => {
+  const html = await readFile(new URL("../ui/index.html", import.meta.url), "utf8")
+  const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8")
+  assert.match(html, /插件介绍与使用说明/)
+  assert.match(html, /https:\/\/github\.com\/Rayree\/magpie-plugin-remote-tunnel#readme/)
+
+  const elements = new Map()
+  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy"]) {
+    elements.set(id, {
+      textContent: id === "phase" ? "读取中…" : "",
+      disabled: false,
+      className: "",
+      classList: {
+        values: new Set(),
+        add(value) { this.values.add(value) },
+        remove(value) { this.values.delete(value) },
+        contains(value) { return this.values.has(value) },
+      },
+      addEventListener() {},
+    })
+  }
+
+  vm.runInNewContext(script, {
+    document: { body: { dataset: { magpieRemoteToken: "test-token" } }, getElementById: (id) => elements.get(id) },
+    fetch: async () => { throw new TypeError("Failed to fetch") },
+    setInterval() {},
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(elements.get("phase").textContent, "控制服务不可用")
+  assert.match(elements.get("message").textContent, /无法连接插件控制服务/)
+  assert.equal(elements.get("start").disabled, false)
+})
+
+test("control page fetches a fresh service token and retries once after an expired token", async () => {
+  const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8")
+  const elements = new Map()
+  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy"]) {
+    elements.set(id, {
+      textContent: id === "phase" ? "读取中…" : "",
+      disabled: false,
+      className: "",
+      classList: { add() {}, remove() {}, contains() { return true } },
+      addEventListener() {},
+    })
+  }
+
+  const requests = []
+  vm.runInNewContext(script, {
+    document: { body: { dataset: { magpieRemoteToken: "stale-token" } }, getElementById: (id) => elements.get(id) },
+    fetch: async (url, init = {}) => {
+      requests.push({ url, headers: init.headers || {} })
+      if (url === "/") return { ok: true, text: async () => '<body data-magpie-remote-token="fresh-token">' }
+      if (requests.filter((request) => request.url === "/api/status").length === 1) {
+        return { ok: false, status: 401, json: async () => ({ error: "stale token" }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ phase: "off", enabled: false, running: false }) }
+    },
+    setInterval() {},
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(requests.map((request) => request.url), ["/api/status", "/", "/api/status"])
+  assert.equal(requests[2].headers["x-magpie-remote-token"], "fresh-token")
+  assert.equal(elements.get("phase").textContent, "未开启")
 })
 
 test("control page protects its status API with a private per-run token", async () => {
@@ -31,6 +99,7 @@ test("control page protects its status API with a private per-run token", async 
     const html = await root.text()
     const token = html.match(/data-magpie-remote-token="([^"]+)"/)?.[1] || ""
     assert.equal(typeof token, "string")
+    assert.match(html, new RegExp('<script src="app\\.js" nonce="' + token + '"></script>'))
     assert.equal((await fetch("http://127.0.0.1:" + port + "/api/status")).status, 401)
     const response = await fetch("http://127.0.0.1:" + port + "/api/status", { headers: { "x-magpie-remote-token": token } })
     assert.equal(response.status, 200)
