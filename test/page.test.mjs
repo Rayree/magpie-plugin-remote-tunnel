@@ -35,3 +35,25 @@ test("control page protects its status API with a private per-run token", async 
     await rm(dataDir, { recursive: true, force: true })
   }
 })
+
+test("control API answers the sandbox CORS preflight for its token header", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-page-cors-"))
+  const port = 39129
+  const service = await startControlServer({}, { dataDir, configDir: dataDir, port })
+  try {
+    const response = await fetch("http://127.0.0.1:" + port + "/api/status", {
+      method: "OPTIONS",
+      headers: {
+        origin: "null",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "x-magpie-remote-token",
+      },
+    })
+    assert.equal(response.status, 204)
+    assert.equal(response.headers.get("access-control-allow-origin"), "null")
+    assert.match(response.headers.get("access-control-allow-headers"), /x-magpie-remote-token/i)
+  } finally {
+    await service.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})

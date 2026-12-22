@@ -16,11 +16,23 @@ function servicePort(options = {}) {
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : DEFAULT_PORT
 }
 
-function json(response, status, body) {
+function corsHeaders(request) {
+  const origin = String(request?.headers?.origin || "")
+  const allowed = origin === "null" || /^https?:\/\//i.test(origin) ? origin || "null" : "null"
+  return {
+    "access-control-allow-origin": allowed,
+    "access-control-allow-headers": TOKEN_HEADER + ", content-type",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    vary: "Origin",
+  }
+}
+
+function json(response, status, body, request) {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    ...corsHeaders(request),
   })
   response.end(JSON.stringify(body))
 }
@@ -168,41 +180,46 @@ async function listen(server, port) {
 
 async function handle(runtime, request, response) {
   const pathname = new URL(request.url || "/", "http://127.0.0.1").pathname
+  if (request.method === "OPTIONS") {
+    response.writeHead(204, corsHeaders(request))
+    response.end()
+    return
+  }
   if (pathname === "/api/ping" && request.method === "GET") {
-    json(response, 200, { service: SERVICE_NAME, ok: true })
+    json(response, 200, { service: SERVICE_NAME, ok: true }, request)
     return
   }
   if (pathname.startsWith("/api/") && !tokenMatches(request, runtime.token)) {
-    json(response, 401, { error: "远程透传控制令牌无效。" })
+    json(response, 401, { error: "远程透传控制令牌无效。" }, request)
     return
   }
   if (pathname === "/api/status" && request.method === "GET") {
     const { state, tunnel } = await inspect(runtime)
-    json(response, 200, stateView(runtime, state, tunnel))
+    json(response, 200, stateView(runtime, state, tunnel), request)
     return
   }
   if (pathname === "/api/start" && request.method === "POST") {
     begin(runtime)
-    json(response, 202, { ok: true, phase: "starting" })
+    json(response, 202, { ok: true, phase: "starting" }, request)
     return
   }
   if (pathname === "/api/stop" && request.method === "POST") {
     try {
       await end(runtime)
-      json(response, runtime.operation ? 202 : 200, { ok: true, phase: runtime.operation ? "stopping" : "off" })
+      json(response, runtime.operation ? 202 : 200, { ok: true, phase: runtime.operation ? "stopping" : "off" }, request)
     } catch (error) {
       runtime.error = normalizeError(error)
-      json(response, 500, { error: runtime.error })
+      json(response, 500, { error: runtime.error }, request)
     }
     return
   }
   if (pathname === "/api/connection" && request.method === "GET") {
     const { state, tunnel } = await inspect(runtime)
     if (!tunnel || !tunnel.publicURL || tunnel.stopping) {
-      json(response, 409, { error: "远程透传尚未就绪。" })
+      json(response, 409, { error: "远程透传尚未就绪。" }, request)
       return
     }
-    json(response, 200, { url: tunnel.publicURL + "/v1", key: tunnel.key, modelCount: tunnel.modelCount || 0, shortId: state?.shortId || tunnel.shortId })
+    json(response, 200, { url: tunnel.publicURL + "/v1", key: tunnel.key, modelCount: tunnel.modelCount || 0, shortId: state?.shortId || tunnel.shortId }, request)
     return
   }
   if (pathname === "/" || pathname === "/index.html") {
