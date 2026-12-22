@@ -221,12 +221,17 @@ async function handle(runtime, request, response) {
     return
   }
   if (pathname === "/" || pathname === "/index.html") {
+    const serviceOrigin = "http://127.0.0.1:" + runtime.port
     response.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       // The desktop page is framed from wails://localhost. WebKit does not
       // treat a bare wildcard as allowing that custom scheme.
-      "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-" + runtime.token + "'; connect-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors * wails:",
+      // The page remains inside Magpie's sandboxed iframe after it
+      // navigates here, so its origin is opaque. WebKit does not consider
+      // that origin to match connect-src 'self'. Name the loopback service
+      // explicitly so the status fetch is allowed in the desktop window.
+      "content-security-policy": "default-src 'self'; script-src 'self' 'nonce-" + runtime.token + "'; connect-src 'self' " + serviceOrigin + "; style-src 'self' 'unsafe-inline'; frame-ancestors * wails:",
       "x-content-type-options": "nosniff",
     })
     response.end(await pageHTML(runtime.token))
