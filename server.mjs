@@ -18,11 +18,11 @@ function servicePort(options = {}) {
 
 function corsHeaders(request) {
   const origin = String(request?.headers?.origin || "")
-  const allowed = origin === "null" || /^https?:\/\//i.test(origin) ? origin || "null" : "null"
+  const allowed = origin === "null" || /^(?:https?:|wails:)\/\//i.test(origin) ? origin || "null" : "null"
   return {
     "access-control-allow-origin": allowed,
     "access-control-allow-headers": TOKEN_HEADER + ", content-type",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
     vary: "Origin",
   }
 }
@@ -45,6 +45,21 @@ function tokenMatches(request, token) {
 
 function normalizeError(error) {
   return error instanceof Error ? error.message : String(error || "未知错误")
+}
+
+async function readRequestJSON(request, limit = 1024 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > limit) throw new Error("模型筛选请求内容过大。")
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"))
+  } catch {
+    throw new Error("模型筛选请求不是有效 JSON。")
+  }
 }
 
 async function readAsset(name) {
@@ -193,7 +208,29 @@ async function handle(runtime, request, response) {
   }
   if (pathname === "/api/status" && request.method === "GET") {
     const { state, tunnel } = await inspect(runtime)
-    json(response, 200, stateView(runtime, state, tunnel), request)
+    const view = stateView(runtime, state, tunnel)
+    const filter = await _internal.readModelFilter(runtime.options)
+    view.modelFilter = filter
+    if (tunnel && filter.enabled) view.modelCount = filter.modelIds.length
+    json(response, 200, view, request)
+    return
+  }
+  if (pathname === "/api/models" && request.method === "GET") {
+    const [models, filter] = await Promise.all([
+      _internal.listAvailableModels(runtime.options),
+      _internal.readModelFilter(runtime.options),
+    ])
+    json(response, 200, { models, filter }, request)
+    return
+  }
+  if (pathname === "/api/filter" && request.method === "PUT") {
+    try {
+      const requested = await readRequestJSON(request)
+      const filter = await _internal.saveModelFilter(runtime.options, requested)
+      json(response, 200, { filter }, request)
+    } catch (error) {
+      json(response, 400, { error: normalizeError(error) }, request)
+    }
     return
   }
   if (pathname === "/api/start" && request.method === "POST") {

@@ -11,8 +11,15 @@
   const stop = document.getElementById("stop");
   const show = document.getElementById("show");
   const copy = document.getElementById("copy");
+  const filterEnabled = document.getElementById("filterEnabled");
+  const filterSummary = document.getElementById("filterSummary");
+  const modelList = document.getElementById("modelList");
+  const saveFilter = document.getElementById("saveFilter");
   let connection = null;
   let lastPhase = "";
+  let availableModels = [];
+  let savedFilter = { enabled: false, modelIds: [] };
+  let selectedDraft = [];
 
   const labels = { off: "未开启", starting: "启动中…", running: "运行中", stopping: "关闭中…", error: "启动失败" };
 
@@ -109,11 +116,80 @@
     return connection;
   }
 
+  function selectedModelIds() {
+    return [...modelList.querySelectorAll("input[type=checkbox]:checked")].map(input => input.value);
+  }
+
+  function renderModels() {
+    modelList.replaceChildren();
+    for (const model of availableModels) {
+      const label = document.createElement("label");
+      label.className = "model-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = model.id;
+      checkbox.checked = !filterEnabled.checked || selectedDraft.includes(model.id);
+      checkbox.disabled = !filterEnabled.checked;
+      const text = document.createElement("span");
+      text.append(document.createTextNode((model.name || model.id) + " "));
+      const id = document.createElement("code");
+      id.textContent = model.id;
+      text.append(id);
+      label.append(checkbox, text);
+      modelList.append(label);
+    }
+    filterSummary.textContent = filterEnabled.checked
+      ? selectedModelIds().length + " / " + availableModels.length + " 个模型允许远程访问"
+      : "未启用筛选，当前模型均可透传。";
+    saveFilter.disabled = filterEnabled.checked === savedFilter.enabled &&
+      (!filterEnabled.checked || selectedModelIds().slice().sort().join("\n") === savedFilter.modelIds.slice().sort().join("\n"));
+  }
+
+  async function loadModels() {
+    try {
+      const result = await api("/api/models");
+      availableModels = result.models || [];
+      savedFilter = result.filter || { enabled: false, modelIds: [] };
+      selectedDraft = savedFilter.enabled ? [...savedFilter.modelIds] : availableModels.map(model => model.id);
+      filterEnabled.checked = savedFilter.enabled;
+      renderModels();
+    } catch (error) {
+      modelList.textContent = error.message;
+      filterSummary.textContent = "读取模型清单失败";
+    }
+  }
+
   start.addEventListener("click", async () => {
     start.disabled = true;
     try { await api("/api/start", { method: "POST" }); }
     catch (error) { message.className = "error"; message.textContent = error.message; }
     await refresh();
+  });
+
+  filterEnabled.addEventListener("change", renderModels);
+  modelList.addEventListener("change", () => {
+    selectedDraft = selectedModelIds();
+    renderModels();
+  });
+  saveFilter.addEventListener("click", async () => {
+    saveFilter.disabled = true;
+    try {
+      const result = await api("/api/filter", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: filterEnabled.checked, modelIds: selectedModelIds() }),
+      });
+      savedFilter = result.filter;
+      selectedDraft = [...savedFilter.modelIds];
+      renderModels();
+      message.className = "success";
+      message.textContent = "模型筛选已保存，并已应用到远程入口。";
+      await refresh();
+    } catch (error) {
+      saveFilter.disabled = false;
+      message.className = "error";
+      message.textContent = error.message;
+    }
   });
 
   stop.addEventListener("click", async () => {
@@ -146,5 +222,6 @@
   });
 
   refresh();
+  loadModels();
   setInterval(refresh, 2000);
 })();

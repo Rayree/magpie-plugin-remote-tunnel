@@ -22,6 +22,7 @@ const spawnPromises = new Map()
 const enablePromises = new Map()
 const remoteKeyPromises = new Map()
 const stateWritePromises = new Map()
+const modelFilterWritePromises = new Map()
 
 function instanceIdFor(options = {}) {
   return options.instanceId || createHash("sha256").update(resolveConfigDirectory(options)).digest("hex").slice(0, 16)
@@ -203,7 +204,69 @@ async function checkGateway(options = {}, dependencies = {}) {
   if (!key) throw new Error("没有找到 Magpie LAN API Key。请先在 Magpie 设置中启用局域网服务。")
   const models = await fetchModels(localEndpoint(port), key, dependencies.fetch || fetch)
   if (!models.length) throw new Error("Magpie 当前没有可透传的模型。")
-  return { port, key, modelCount: models.length }
+  return { port, key, models, modelCount: models.length }
+}
+
+function modelFilterFile(options = {}) {
+  return path.join(resolveDataDirectory(options), "remote-tunnel", "model-filter.json")
+}
+
+function normalizeModelIds(value) {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter(id => typeof id === "string").map(id => id.trim()).filter(Boolean))]
+}
+
+async function readModelFilter(options = {}, dependencies = {}) {
+  try {
+    const read = dependencies.readFile || readFile
+    const value = JSON.parse(await read(modelFilterFile(options), "utf8"))
+    return { enabled: value.enabled === true, modelIds: normalizeModelIds(value.modelIds) }
+  } catch (error) {
+    if (error?.code === "ENOENT") return { enabled: false, modelIds: [] }
+    throw error
+  }
+}
+
+async function writeModelFilter(options = {}, filter, dependencies = {}) {
+  const target = modelFilterFile(options)
+  const previous = modelFilterWritePromises.get(target) || Promise.resolve()
+  const writing = previous.catch(() => {}).then(() => writeModelFilterFile(target, filter, dependencies))
+  modelFilterWritePromises.set(target, writing)
+  try {
+    return await writing
+  } finally {
+    if (modelFilterWritePromises.get(target) === writing) modelFilterWritePromises.delete(target)
+  }
+}
+
+async function writeModelFilterFile(target, filter, dependencies = {}) {
+  const directory = path.dirname(target)
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  await (dependencies.chmod || chmod)(directory, 0o700)
+  const temporary = target + ".tmp"
+  const safeFilter = { enabled: filter.enabled === true, modelIds: normalizeModelIds(filter.modelIds) }
+  await (dependencies.writeFile || writeFile)(temporary, JSON.stringify(safeFilter), { mode: 0o600 })
+  await (dependencies.chmod || chmod)(temporary, 0o600)
+  await (dependencies.rename || rename)(temporary, target)
+  return safeFilter
+}
+
+async function listAvailableModels(options = {}, dependencies = {}) {
+  const gateway = await checkGateway(options, dependencies)
+  return gateway.models.map(model => ({
+    id: typeof model?.id === "string" ? model.id : "",
+    name: typeof model?.name === "string" && model.name ? model.name : model?.id,
+  })).filter(model => model.id)
+}
+
+async function saveModelFilter(options = {}, requested, dependencies = {}) {
+  if (!requested || typeof requested !== "object" || typeof requested.enabled !== "boolean" || !Array.isArray(requested.modelIds)) {
+    throw new Error("模型筛选设置无效。")
+  }
+  const models = await listAvailableModels(options, dependencies)
+  const availableIds = new Set(models.map(model => model.id))
+  const modelIds = normalizeModelIds(requested.modelIds).filter(id => availableIds.has(id))
+  return writeModelFilter(options, { enabled: requested.enabled, modelIds }, dependencies)
 }
 
 async function readState(options = {}, read = readFile) {
@@ -378,7 +441,7 @@ async function startRemoteProxy(instanceId, gateway, remoteKey, options = {}, de
   const instanceSuffix = createHash("sha256").update(String(instanceId)).digest("hex").slice(0, 16)
   const configPath = path.join(directory, "proxy-" + instanceSuffix + ".json")
   const temporaryConfigPath = configPath + ".tmp"
-  const config = JSON.stringify({ gatewayPort: gateway.port, gatewayKey: gateway.key, remoteKey })
+  const config = JSON.stringify({ gatewayPort: gateway.port, gatewayKey: gateway.key, remoteKey, modelFilterPath: modelFilterFile(options) })
   await (dependencies.writeFile || writeFile)(temporaryConfigPath, config, { mode: 0o600 })
   await (dependencies.chmod || chmod)(temporaryConfigPath, 0o600)
   await (dependencies.rename || rename)(temporaryConfigPath, configPath)
@@ -910,6 +973,11 @@ export const _internal = {
   tunnelURLFromOutput,
   fetchModels,
   checkGateway,
+  modelFilterFile,
+  readModelFilter,
+  writeModelFilter,
+  listAvailableModels,
+  saveModelFilter,
   readState,
   commandLineFor,
   ownsTunnelCommandLine,

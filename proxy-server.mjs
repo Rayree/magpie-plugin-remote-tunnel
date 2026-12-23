@@ -88,9 +88,73 @@ function isValidPort(value) {
   return Number.isInteger(port) && port > 0 && port < 65536
 }
 
+async function readModelFilter(config) {
+  if (!config.modelFilterPath) return { enabled: false, modelIds: [] }
+  try {
+    const filter = JSON.parse(await readFile(config.modelFilterPath, "utf8"))
+    const modelIds = Array.isArray(filter.modelIds)
+      ? [...new Set(filter.modelIds.filter(id => typeof id === "string" && id.trim()).map(id => id.trim()))]
+      : []
+    return { enabled: filter.enabled === true, modelIds }
+  } catch (error) {
+    if (error?.code === "ENOENT") return { enabled: false, modelIds: [] }
+    throw error
+  }
+}
+
+function jsonError(response, status, message) {
+  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" })
+  response.end(JSON.stringify({ error: message }))
+}
+
+function isModelListPath(pathname) {
+  return /(?:^|\/)models$/.test(pathname)
+}
+
+function modelFromBody(body, contentType = "") {
+  if (!body.length) return ""
+  const multipart = contentType.match(/(?:^|;)\s*boundary=(?:"([^"]+)"|([^;\s]+))/i)
+  if (contentType.toLowerCase().startsWith("multipart/form-data") && multipart) {
+    const boundary = Buffer.from("--" + (multipart[1] || multipart[2]))
+    const headerSeparator = Buffer.from("\r\n\r\n")
+    let offset = 0
+    while (true) {
+      const partStart = body.indexOf(boundary, offset)
+      if (partStart < 0) return ""
+      const headersStart = partStart + boundary.length + 2
+      const headersEnd = body.indexOf(headerSeparator, headersStart)
+      if (headersEnd < 0) return ""
+      const headers = body.toString("utf8", headersStart, headersEnd)
+      const contentStart = headersEnd + headerSeparator.length
+      const nextPart = body.indexOf(boundary, contentStart)
+      if (nextPart < 0) return ""
+      if (/content-disposition:[^\r\n]*\bname="model"/i.test(headers)) {
+        const contentEnd = body[nextPart - 2] === 13 && body[nextPart - 1] === 10 ? nextPart - 2 : nextPart
+        return body.toString("utf8", contentStart, contentEnd)
+      }
+      offset = nextPart
+    }
+  }
+  try {
+    const parsed = JSON.parse(body.toString("utf8"))
+    return typeof parsed.model === "string" ? parsed.model : ""
+  } catch {
+    return ""
+  }
+}
+
+function isModelGenerationPath(pathname) {
+  return /(?:^|\/)(?:chat\/completions|completions|responses(?:\/.*)?|embeddings|messages|images\/(?:generations|edits|variations)|audio\/(?:speech|transcriptions|translations)|rerank)$/.test(pathname)
+}
+
+function bodyLimitExceeded(request, limit = 64 * 1024 * 1024) {
+  const length = Number(request.headers["content-length"])
+  return Number.isFinite(length) && length > limit
+}
+
 export function createRemoteProxyServer(config, dependencies = {}) {
   const transport = dependencies.http || http
-  const server = transport.createServer((request, response) => {
+  const server = transport.createServer(async (request, response) => {
     let url
     try { url = new URL(request.url, "http://magpie-remote.local") }
     catch { response.writeHead(400).end(); return }
@@ -117,11 +181,69 @@ export function createRemoteProxyServer(config, dependencies = {}) {
       return
     }
 
+    let modelFilter
+    try { modelFilter = await readModelFilter(config) }
+    catch { jsonError(response, 503, "Remote model filter is unavailable"); return }
+    const filterEnabled = modelFilter.enabled
+    const allowedModels = new Set(modelFilter.modelIds)
+    if (filterEnabled && isModelListPath(url.pathname) && request.method !== "GET") {
+      jsonError(response, 403, "Remote access to model catalog changes is disabled"); return
+    }
+    const modelPath = url.pathname.match(/(?:^|\/)models\/([^/:]+)(?::[^/]+)?$/)?.[1]
+    if (filterEnabled && modelPath) {
+      let requestedModel
+      try { requestedModel = decodeURIComponent(modelPath) }
+      catch { jsonError(response, 400, "Requested model path is invalid"); return }
+      if (!allowedModels.has(requestedModel)) {
+        jsonError(response, 403, "Requested model is not enabled for remote access"); return
+      }
+    }
+    const queryModel = url.searchParams.get("model")
+    if (filterEnabled && queryModel && !allowedModels.has(queryModel)) {
+      jsonError(response, 403, "Requested model is not enabled for remote access"); return
+    }
+
+    const isJSONBody = filterEnabled && request.headers["content-type"]?.toLowerCase().includes("application/json")
+    const modelGenerationRequest = filterEnabled && isModelGenerationPath(url.pathname) && request.method !== "GET" && request.method !== "HEAD"
+    const shouldBufferRequest = (isJSONBody || modelGenerationRequest) && request.method !== "GET" && request.method !== "HEAD"
+    if (shouldBufferRequest && bodyLimitExceeded(request)) {
+      request.resume()
+      jsonError(response, 413, "Request body is too large for remote model filtering")
+      return
+    }
+
+    let requestBody = null
+    if (shouldBufferRequest) {
+      const chunks = []
+      let totalBytes = 0
+      const bodyLimit = 64 * 1024 * 1024
+      try {
+        for await (const chunk of request) {
+          totalBytes += chunk.length
+          if (totalBytes > bodyLimit) {
+            jsonError(response, 413, "Request body is too large for remote model filtering")
+            return
+          }
+          chunks.push(chunk)
+        }
+      } catch {
+        jsonError(response, 400, "Request body could not be read")
+        return
+      }
+      requestBody = Buffer.concat(chunks)
+      const requestedModel = modelFromBody(requestBody, request.headers["content-type"] || "")
+      if ((modelGenerationRequest && !requestedModel) || (requestedModel && !allowedModels.has(requestedModel))) {
+        jsonError(response, 403, "Requested model is not enabled for remote access")
+        return
+      }
+    }
+
     url.searchParams.delete("key")
     const upstreamPath = url.pathname + url.search
     const normalizedHeaders = Object.fromEntries(Object.entries(request.headers).map(([name, value]) => [name.toLowerCase(), value]))
     const requestHeaders = upstreamHeaders(normalizedHeaders, config.gatewayKey)
-    if (request.headers["content-length"] !== undefined) requestHeaders["content-length"] = request.headers["content-length"]
+    if (requestBody) requestHeaders["content-length"] = String(requestBody.length)
+    if (filterEnabled && isModelListPath(url.pathname)) requestHeaders["accept-encoding"] = "identity"
     const upstream = transport.request({
       host: "127.0.0.1",
       port: Number(config.gatewayPort),
@@ -129,8 +251,27 @@ export function createRemoteProxyServer(config, dependencies = {}) {
       path: upstreamPath,
       headers: requestHeaders,
     }, result => {
-      response.writeHead(result.statusCode || 502, downstreamHeaders(result.headers))
-      result.pipe(response)
+      const headers = downstreamHeaders(result.headers)
+      if (!filterEnabled || !isModelListPath(url.pathname) || request.method !== "GET" || (result.statusCode || 502) < 200 || (result.statusCode || 502) >= 300) {
+        response.writeHead(result.statusCode || 502, headers)
+        result.pipe(response)
+        return
+      }
+      const chunks = []
+      result.on("data", chunk => chunks.push(chunk))
+      result.once("end", () => {
+        try {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+          if (Array.isArray(body.data)) body.data = body.data.filter(model => allowedModels.has(model?.id))
+          const filteredBody = Buffer.from(JSON.stringify(body))
+          delete headers["content-length"]
+          headers["content-length"] = String(filteredBody.length)
+          response.writeHead(result.statusCode || 502, headers)
+          response.end(filteredBody)
+        } catch {
+          jsonError(response, 502, "Magpie returned an invalid model catalog")
+        }
+      })
     })
     upstream.once("error", error => {
       if (!response.headersSent) response.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" })
@@ -140,7 +281,8 @@ export function createRemoteProxyServer(config, dependencies = {}) {
     })
     request.once("aborted", () => upstream.destroy())
     response.once("close", () => { if (!response.writableEnded) upstream.destroy() })
-    request.pipe(upstream)
+    if (requestBody) upstream.end(requestBody)
+    else request.pipe(upstream)
   })
   return server
 }

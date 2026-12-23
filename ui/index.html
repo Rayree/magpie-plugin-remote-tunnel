@@ -22,6 +22,11 @@
     .success { color: #16803c; }
     .intro { margin: 8px 0 0; }
     .intro a { color: LinkText; }
+    .filter-options { display: grid; gap: 12px; }
+    .filter-toggle { display: flex; align-items: center; gap: 9px; }
+    .model-list { display: grid; gap: 6px; max-height: 300px; overflow: auto; padding: 4px 0; }
+    .model-option { display: flex; align-items: flex-start; gap: 9px; overflow-wrap: anywhere; }
+    .model-option code { color: GrayText; }
     .hidden { display: none; }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
@@ -35,6 +40,12 @@
       <div class="row"><span class="label">状态</span><strong id="phase">读取中…</strong></div>
       <div class="row"><span class="label">模型</span><span id="models">—</span></div>
       <div class="row"><span class="label">API URL</span><span class="value" id="url">—</span></div>
+      <div class="filter-options">
+        <label class="filter-toggle"><input id="filterEnabled" type="checkbox">仅允许所选模型通过远程入口</label>
+        <div class="muted" id="filterSummary">未启用筛选，当前模型均可透传。</div>
+        <div class="model-list" id="modelList" aria-live="polite"></div>
+        <div><button id="saveFilter" disabled>保存模型筛选</button></div>
+      </div>
       <div class="row hidden" id="keyRow"><span class="label">透传 Key</span><span class="value" id="key"></span></div>
       <div class="actions">
         <button class="primary" id="start">开启远程透传</button>

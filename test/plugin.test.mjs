@@ -46,6 +46,27 @@ test("probes the protected local model list and rejects empty or invalid keys", 
   }
 })
 
+test("stores an enabled model allowlist using only IDs in the current Magpie catalog", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-filter-"))
+  try {
+    const fetcher = async () => new Response(JSON.stringify({
+      data: [{ id: "model-a", name: "Model A" }, { id: "model-b" }],
+    }), { headers: { "content-type": "application/json" } })
+    const models = await _internal.listAvailableModels({ gatewayPort: 3451, gatewayKey: "gateway-test", dataDir }, { fetch: fetcher })
+    assert.deepEqual(models, [{ id: "model-a", name: "Model A" }, { id: "model-b", name: "model-b" }])
+    const filter = await _internal.saveModelFilter({ gatewayPort: 3451, gatewayKey: "gateway-test", dataDir }, {
+      enabled: true,
+      modelIds: ["model-b", "unknown", "model-b"],
+    }, { fetch: fetcher })
+    assert.deepEqual(filter, { enabled: true, modelIds: ["model-b"] })
+    assert.deepEqual(await _internal.readModelFilter({ dataDir }), filter)
+    assert.equal((await stat(path.join(dataDir, "remote-tunnel", "model-filter.json"))).mode & 0o777, 0o600)
+    await assert.rejects(() => _internal.saveModelFilter({ dataDir }, { enabled: true }), /模型筛选设置无效/)
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test("extracts only public Quick Tunnel addresses", () => {
   assert.equal(_internal.publicOrigin("https://clean-fox.trycloudflare.com"), "https://clean-fox.trycloudflare.com")
   assert.equal(_internal.publicOrigin("https://api.trycloudflare.com"), "")
@@ -240,6 +261,138 @@ test("proxy authenticates a remote key, replaces it with the LAN key and streams
   }
 })
 
+test("proxy filters the remote model catalog and blocks requests for unselected models", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-filter-proxy-"))
+  const remoteKey = "remote-proxy-test-key"
+  let forwardedChat = ""
+  const gateway = http.createServer((request, response) => {
+    assert.equal(request.headers.authorization, "Bearer local-proxy-test-key")
+    if (request.url === "/v1/models") {
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end(JSON.stringify({ data: [{ id: "model-a" }, { id: "model-b" }] }))
+      return
+    }
+    if (request.url === "/v1/models/model-b") {
+      response.writeHead(200, { "content-type": "application/json" }).end('{"id":"model-b"}')
+      return
+    }
+    if (request.url === "/v1beta/models/model-b:generateContent") {
+      request.resume()
+      response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}')
+      return
+    }
+    if (request.url === "/v1/chat/completions") {
+      let body = ""
+      request.setEncoding("utf8")
+      request.on("data", chunk => { body += chunk })
+      request.on("end", () => {
+        forwardedChat = body
+        response.writeHead(200, { "content-type": "application/json" }).end(body)
+      })
+      return
+    }
+    if (request.url === "/v1/messages") {
+      request.resume()
+      request.once("end", () => response.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}'))
+    }
+  })
+  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve))
+  const filterPath = path.join(dataDir, "model-filter.json")
+  await writeFile(filterPath, JSON.stringify({ enabled: true, modelIds: ["model-b"] }))
+  const proxy = createRemoteProxyServer({
+    gatewayPort: gateway.address().port,
+    gatewayKey: "local-proxy-test-key",
+    remoteKey,
+    modelFilterPath: filterPath,
+  })
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve))
+  const baseURL = "http://127.0.0.1:" + proxy.address().port
+  const headers = { authorization: "Bearer " + remoteKey, "content-type": "application/json" }
+  try {
+    const modelsResponse = await fetch(baseURL + "/v1/models", { headers })
+    assert.equal(modelsResponse.status, 200)
+    assert.deepEqual((await modelsResponse.json()).data, [{ id: "model-b" }])
+
+    const allowedDetail = await fetch(baseURL + "/v1/models/model-b", { headers })
+    assert.equal(allowedDetail.status, 200)
+    const deniedDetail = await fetch(baseURL + "/v1/models/model-a", { headers })
+    assert.equal(deniedDetail.status, 403)
+    const deniedCatalogHead = await fetch(baseURL + "/v1/models", { method: "HEAD", headers })
+    assert.equal(deniedCatalogHead.status, 403)
+
+    const denied = await fetch(baseURL + "/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "model-a", messages: [] }),
+    })
+    assert.equal(denied.status, 403)
+    assert.equal(forwardedChat, "")
+
+    const missingModel = await fetch(baseURL + "/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ messages: [] }),
+    })
+    assert.equal(missingModel.status, 403)
+
+    const deniedQueryModel = await fetch(baseURL + "/v1/chat/completions?model=model-a", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "model-b", messages: [] }),
+    })
+    assert.equal(deniedQueryModel.status, 403)
+
+    const allowedGemini = await fetch(baseURL + "/v1beta/models/model-b:generateContent", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ contents: [] }),
+    })
+    assert.equal(allowedGemini.status, 200)
+    const deniedGemini = await fetch(baseURL + "/v1beta/models/model-a:generateContent", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ contents: [] }),
+    })
+    assert.equal(deniedGemini.status, 403)
+
+    const multipartBody = [
+      "--model-boundary",
+      'Content-Disposition: form-data; name="model"',
+      "",
+      "model-a",
+      "--model-boundary--",
+      "",
+    ].join("\r\n")
+    const deniedMultipart = await fetch(baseURL + "/v1/messages", {
+      method: "POST",
+      headers: { ...headers, "content-type": "multipart/form-data; boundary=model-boundary" },
+      body: multipartBody,
+    })
+    assert.equal(deniedMultipart.status, 403)
+
+    const allowedMultipart = await fetch(baseURL + "/v1/messages", {
+      method: "POST",
+      headers: { ...headers, "content-type": "multipart/form-data; boundary=model-boundary" },
+      body: multipartBody.replace("model-a", "model-b"),
+    })
+    assert.equal(allowedMultipart.status, 200)
+
+    const allowed = await fetch(baseURL + "/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "model-b", messages: [] }),
+    })
+    assert.equal(allowed.status, 200)
+    assert.equal(JSON.parse(forwardedChat).model, "model-b")
+  } finally {
+    await Promise.all([
+      new Promise(resolve => { proxy.close(resolve); proxy.closeAllConnections?.() }),
+      new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections?.() }),
+    ])
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test("proxy removes query API keys while retaining unrelated query parameters", async () => {
   const remoteKey = "remote-proxy-test-key"
   const gateway = http.createServer((request, response) => {
@@ -275,6 +428,7 @@ test("starts the packaged proxy child and confirms its loopback health endpoint"
     const config = JSON.parse(await readFile(proxy.configPath, "utf8"))
     assert.equal(config.gatewayKey, "proxy-child-lan-key")
     assert.equal(config.remoteKey, "proxy-child-remote-key")
+    assert.equal(config.modelFilterPath, path.join(dataDir, "remote-tunnel", "model-filter.json"))
     const commandLine = await _internal.commandLineFor(proxy.pid)
     assert.equal(_internal.ownsProxyCommandLine(commandLine, proxy.configPath), true)
     const exitPromise = new Promise(resolve => proxy.child.once("exit", code => resolve(code)))

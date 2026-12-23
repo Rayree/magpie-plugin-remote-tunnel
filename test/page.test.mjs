@@ -11,7 +11,7 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.equal(plugin.id, "magpie-remote-tunnel")
   assert.equal(typeof plugin.server, "function")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.version, "0.2.4")
+  assert.equal(pkg.version, "0.2.6")
   assert.equal(pkg.main, "./entry.mjs")
   assert.ok(pkg.keywords.includes("magpie-page"))
   assert.equal(pkg.repository.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel.git")
@@ -28,7 +28,7 @@ test("control page links its introduction and replaces the loading label when it
   assert.match(html, /https:\/\/github\.com\/Rayree\/magpie-plugin-remote-tunnel#readme/)
 
   const elements = new Map()
-  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy"]) {
+  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy", "filterEnabled", "filterSummary", "modelList", "saveFilter"]) {
     elements.set(id, {
       textContent: id === "phase" ? "读取中…" : "",
       disabled: false,
@@ -40,6 +40,9 @@ test("control page links its introduction and replaces the loading label when it
         contains(value) { return this.values.has(value) },
       },
       addEventListener() {},
+      append() {},
+      replaceChildren() {},
+      querySelectorAll() { return [] },
     })
   }
 
@@ -58,13 +61,16 @@ test("control page links its introduction and replaces the loading label when it
 test("control page fetches a fresh service token and retries once after an expired token", async () => {
   const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8")
   const elements = new Map()
-  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy"]) {
+  for (const id of ["phase", "models", "url", "key", "keyRow", "message", "start", "stop", "show", "copy", "filterEnabled", "filterSummary", "modelList", "saveFilter"]) {
     elements.set(id, {
       textContent: id === "phase" ? "读取中…" : "",
       disabled: false,
       className: "",
       classList: { add() {}, remove() {}, contains() { return true } },
       addEventListener() {},
+      append() {},
+      replaceChildren() {},
+      querySelectorAll() { return [] },
     })
   }
 
@@ -83,8 +89,8 @@ test("control page fetches a fresh service token and retries once after an expir
   })
   await new Promise((resolve) => setImmediate(resolve))
 
-  assert.deepEqual(requests.map((request) => request.url), ["/api/status", "/", "/api/status"])
-  assert.equal(requests[2].headers["x-magpie-remote-token"], "fresh-token")
+  assert.deepEqual(requests.map((request) => request.url).filter(url => url.startsWith("/api/")), ["/api/status", "/api/models", "/api/status", "/api/models"])
+  assert.ok(requests.filter(request => request.url.startsWith("/api/")).slice(2).every(request => request.headers["x-magpie-remote-token"] === "fresh-token"))
   assert.equal(elements.get("phase").textContent, "未开启")
 })
 
@@ -127,6 +133,62 @@ test("control API answers the sandbox CORS preflight for its token header", asyn
     assert.equal(response.headers.get("access-control-allow-origin"), "null")
     assert.match(response.headers.get("access-control-allow-headers"), /x-magpie-remote-token/i)
   } finally {
+    await service.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test("control API allows the Magpie desktop wails origin", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-page-wails-"))
+  const port = 39131
+  const service = await startControlServer({}, { dataDir, configDir: dataDir, port })
+  try {
+    const response = await fetch("http://127.0.0.1:" + port + "/api/status", {
+      method: "OPTIONS",
+      headers: {
+        origin: "wails://localhost",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "x-magpie-remote-token",
+      },
+    })
+    assert.equal(response.status, 204)
+    assert.equal(response.headers.get("access-control-allow-origin"), "wails://localhost")
+  } finally {
+    await service.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test("control API lists models and saves a selected-model filter", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-filter-page-"))
+  const port = 39130
+  const fetcher = async () => new Response(JSON.stringify({ data: [{ id: "model-a" }, { id: "model-b" }] }), {
+    headers: { "content-type": "application/json" },
+  })
+  const service = await startControlServer({}, { dataDir, configDir: dataDir, port, gatewayPort: 3451, gatewayKey: "gateway-test" })
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async (input, init) => String(input).startsWith("http://127.0.0.1:3451/")
+      ? fetcher(input, init)
+      : originalFetch(input, init)
+    const root = await fetch("http://127.0.0.1:" + port + "/")
+    const token = (await root.text()).match(/data-magpie-remote-token="([^"]+)"/)?.[1]
+    const modelsResponse = await fetch("http://127.0.0.1:" + port + "/api/models", {
+      headers: { "x-magpie-remote-token": token },
+    })
+    assert.deepEqual(await modelsResponse.json(), {
+      models: [{ id: "model-a", name: "model-a" }, { id: "model-b", name: "model-b" }],
+      filter: { enabled: false, modelIds: [] },
+    })
+    const saveResponse = await fetch("http://127.0.0.1:" + port + "/api/filter", {
+      method: "PUT",
+      headers: { "x-magpie-remote-token": token, "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, modelIds: ["model-b"] }),
+    })
+    assert.equal(saveResponse.status, 200)
+    assert.deepEqual((await saveResponse.json()).filter, { enabled: true, modelIds: ["model-b"] })
+  } finally {
+    globalThis.fetch = originalFetch
     await service.close()
     await rm(dataDir, { recursive: true, force: true })
   }
