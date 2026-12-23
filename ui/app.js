@@ -1,6 +1,10 @@
 (() => {
   const token = document.body?.dataset?.magpieRemoteToken || window.__MAGPIE_REMOTE_TUNNEL_TOKEN__ || "";
   const serviceBase = new URL(".", window.location.href);
+  const serviceParams = typeof URLSearchParams === "function" ? new URLSearchParams(window.location.search) : null;
+  const returnPage = serviceParams?.get("_magpie_page") || "";
+  const retryCount = Number(serviceParams?.get("_magpie_retry") || 0);
+  const maxRecoveryAttempts = 12;
   const headers = { "x-magpie-remote-token": token };
   const phase = document.getElementById("phase");
   const models = document.getElementById("models");
@@ -21,6 +25,7 @@
   let availableModels = [];
   let savedFilter = { enabled: false, modelIds: [] };
   let selectedDraft = [];
+  let recoveryTimer = null;
 
   const labels = { off: "未开启", starting: "启动中…", running: "运行中", stopping: "关闭中…", error: "启动失败" };
 
@@ -58,6 +63,10 @@
 
   function render(state) {
     const current = state.phase || "off";
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = null;
+    }
     phase.textContent = labels[current] || current;
     models.textContent = state.modelCount ? state.modelCount + " 个" : "—";
     url.textContent = state.url || "—";
@@ -103,6 +112,30 @@
     message.className = "error";
     message.textContent = "无法连接插件控制服务。请稍后重试，或重新打开插件页面。";
     lastPhase = "unavailable";
+    scheduleRecovery();
+  }
+
+  function recoveryURL() {
+    if (!returnPage || !Number.isInteger(retryCount) || retryCount >= maxRecoveryAttempts) return "";
+    try {
+      const page = new URL(returnPage);
+      if (!["http:", "https:", "wails:"].includes(page.protocol) || page.username || page.password || !page.pathname.includes("/_magpie/plugin/")) return "";
+      page.searchParams.set("_magpie_retry", String(retryCount + 1));
+      return page.href;
+    } catch {
+      return "";
+    }
+  }
+
+  function scheduleRecovery() {
+    if (recoveryTimer) return;
+    const target = recoveryURL();
+    if (!target || typeof setTimeout !== "function") return;
+    message.textContent = "控制服务已中断，正在重新唤醒插件宿主…";
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null;
+      try { window.location.replace(target); } catch {}
+    }, 1500);
   }
 
   async function refresh() {

@@ -11,7 +11,7 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.equal(plugin.id, "magpie-remote-tunnel")
   assert.equal(typeof plugin.server, "function")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.version, "0.2.7")
+  assert.equal(pkg.version, "0.2.8")
   assert.equal(pkg.main, "./entry.mjs")
   assert.ok(pkg.keywords.includes("magpie-page"))
   assert.equal(pkg.repository.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel.git")
@@ -19,6 +19,13 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.match(pkg.magpie.summary.zh, /远程连接.*模型接口/)
   assert.equal(pkg.magpie.page.file, "page/index.html")
   assert.equal(pkg.magpie.page.service.option, "port")
+})
+
+test("control page contains the host rewarm recovery path", async () => {
+  const script = await readFile(new URL("../ui/app.js", import.meta.url), "utf8")
+  assert.match(script, /_magpie_page/)
+  assert.match(script, /scheduleRecovery/)
+  assert.match(script, /location\.replace\(target\)/)
 })
 
 test("control page links its introduction and replaces the loading label when its service is unreachable", async () => {

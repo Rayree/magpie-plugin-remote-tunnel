@@ -8,6 +8,7 @@
   ]);
   let port = DEFAULT_PORT;
   let service = null;
+  const pageURL = location.href;
   try { await wait(window.magpie?.ready, 5000); } catch {}
   try {
     const options = await wait(window.magpie?.options?.get?.(), 5000);
@@ -33,6 +34,14 @@
   }
   if (!service.pathname.endsWith("/")) service.pathname += "/";
   service.searchParams.set("uiOrigin", service.origin);
+  // Keep the original plugin-page URL across the navigation to the local
+  // control service. Magpie may restart the plugin host while this iframe
+  // remains on the control page. Returning to the plugin page lets Magpie
+  // run its normal pageHost warm-up and start a fresh service.
+  service.searchParams.set("_magpie_page", pageURL);
+  const params = typeof URLSearchParams === "function" ? new URLSearchParams(location.search) : null;
+  const retry = Number(params?.get("_magpie_retry") || 0);
+  service.searchParams.set("_magpie_retry", Number.isInteger(retry) && retry > 0 ? String(retry) : "0");
   const target = service.href;
   const said = document.getElementById("said");
   let attempts = 0;
