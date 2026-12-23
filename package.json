@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-remote-tunnel",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Manage remote access to a Magpie model gateway through a Cloudflare Quick Tunnel",
   "author": {"name": "Rayree", "url": "https://github.com/Rayree"},
   "homepage": "https://github.com/Rayree/magpie-plugin-remote-tunnel#readme",

@@ -11,7 +11,7 @@ test("exports a page service entry instead of a provider entry", async () => {
   assert.equal(plugin.id, "magpie-remote-tunnel")
   assert.equal(typeof plugin.server, "function")
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.version, "0.2.6")
+  assert.equal(pkg.version, "0.2.7")
   assert.equal(pkg.main, "./entry.mjs")
   assert.ok(pkg.keywords.includes("magpie-page"))
   assert.equal(pkg.repository.url, "https://github.com/Rayree/magpie-plugin-remote-tunnel.git")
@@ -48,6 +48,8 @@ test("control page links its introduction and replaces the loading label when it
 
   vm.runInNewContext(script, {
     document: { body: { dataset: { magpieRemoteToken: "test-token" } }, getElementById: (id) => elements.get(id) },
+    URL,
+    window: { location: { href: "http://localhost/_magpie/plugin/_magpie/service/test/" } },
     fetch: async () => { throw new TypeError("Failed to fetch") },
     setInterval() {},
   })
@@ -77,10 +79,15 @@ test("control page fetches a fresh service token and retries once after an expir
   const requests = []
   vm.runInNewContext(script, {
     document: { body: { dataset: { magpieRemoteToken: "stale-token" } }, getElementById: (id) => elements.get(id) },
+    URL,
+    window: { location: { href: "http://localhost/_magpie/plugin/_magpie/service/test/" } },
     fetch: async (url, init = {}) => {
-      requests.push({ url, headers: init.headers || {} })
-      if (url === "/") return { ok: true, text: async () => '<body data-magpie-remote-token="fresh-token">' }
-      if (requests.filter((request) => request.url === "/api/status").length === 1) {
+      const requestURL = new URL(url)
+      requests.push({ url: requestURL, headers: init.headers || {} })
+      if (requestURL.pathname === "/_magpie/plugin/_magpie/service/test/") {
+        return { ok: true, text: async () => '<body data-magpie-remote-token="fresh-token">' }
+      }
+      if (requestURL.pathname.endsWith("/api/status") && requests.filter((request) => request.url.pathname.endsWith("/api/status")).length === 1) {
         return { ok: false, status: 401, json: async () => ({ error: "stale token" }) }
       }
       return { ok: true, status: 200, json: async () => ({ phase: "off", enabled: false, running: false }) }
@@ -89,8 +96,14 @@ test("control page fetches a fresh service token and retries once after an expir
   })
   await new Promise((resolve) => setImmediate(resolve))
 
-  assert.deepEqual(requests.map((request) => request.url).filter(url => url.startsWith("/api/")), ["/api/status", "/api/models", "/api/status", "/api/models"])
-  assert.ok(requests.filter(request => request.url.startsWith("/api/")).slice(2).every(request => request.headers["x-magpie-remote-token"] === "fresh-token"))
+  const apiPaths = requests.map((request) => request.url.pathname).filter(url => url.includes("/api/"))
+  assert.deepEqual(apiPaths, [
+    "/_magpie/plugin/_magpie/service/test/api/status",
+    "/_magpie/plugin/_magpie/service/test/api/models",
+    "/_magpie/plugin/_magpie/service/test/api/status",
+  ])
+  const retriedStatus = requests.filter(request => request.url.pathname.endsWith("/api/status"))[1]
+  assert.equal(retriedStatus.headers["x-magpie-remote-token"], "fresh-token")
   assert.equal(elements.get("phase").textContent, "未开启")
 })
 

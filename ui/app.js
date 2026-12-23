@@ -1,5 +1,6 @@
 (() => {
   const token = document.body?.dataset?.magpieRemoteToken || window.__MAGPIE_REMOTE_TUNNEL_TOKEN__ || "";
+  const serviceBase = new URL(".", window.location.href);
   const headers = { "x-magpie-remote-token": token };
   const phase = document.getElementById("phase");
   const models = document.getElementById("models");
@@ -23,8 +24,12 @@
 
   const labels = { off: "未开启", starting: "启动中…", running: "运行中", stopping: "关闭中…", error: "启动失败" };
 
+  function serviceURL(path) {
+    return new URL(path.replace(/^\/+/, ""), serviceBase);
+  }
+
   async function api(path, init = {}, retryWithFreshToken = true) {
-    const response = await fetch(path, { ...init, headers: { ...headers, ...(init.headers || {}) } });
+    const response = await fetch(serviceURL(path), { ...init, headers: { ...headers, ...(init.headers || {}) } });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (response.status === 401 && retryWithFreshToken && await refreshToken()) {
@@ -39,7 +44,7 @@
 
   async function refreshToken() {
     try {
-      const response = await fetch("/", { cache: "no-store" });
+      const response = await fetch(serviceBase, { cache: "no-store" });
       if (!response.ok) return false;
       const html = await response.text();
       const token = html.match(/data-magpie-remote-token="([^"]+)"/)?.[1];
