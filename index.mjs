@@ -5,7 +5,9 @@ import { createHash, randomBytes, randomInt } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
+import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
+import { abortable, edgeStatus, probePublicRoute, readConnectorLog, updateEdge } from "./plugin/edge-health.mjs"
 import { resolveCloudflared } from "./plugin/cloudflared-runtime.mjs"
 
 const PROVIDER = "magpie-remote-tunnel"
@@ -13,13 +15,17 @@ const DEFAULT_PORT = 3425
 const START_TIMEOUT_MS = 90_000
 const PROBE_TIMEOUT_MS = 8_000
 const WORKER_TIMEOUT_MS = 8_000
+const RETRY_DELAYS_MS = [2000, 5000, 10000, 20000]
 const SHORT_ID_CHARS = "abcdefghijklmnpqrstuvwxyz23456789"
 const SHORT_ID_PATTERN = /^[abcdefghijklmnpqrstuvwxyz23456789]{6}$/
 const DEFAULT_WORKER_URL = "https://abc-tunnel.us"
 const executeFile = promisify(execFile)
 const tunnels = new Map()
+const adopting = new Map()
 const spawnPromises = new Map()
 const enablePromises = new Map()
+const enableControllers = new Map()
+const disablePromises = new Map()
 const remoteKeyPromises = new Map()
 const stateWritePromises = new Map()
 const modelFilterWritePromises = new Map()
@@ -157,15 +163,48 @@ async function registerTunnelURL(shortId, tunnelURL, options = {}, dependencies 
   if (!origin) throw new Error("9router Tunnel Worker URL 无效。")
   if (!SHORT_ID_PATTERN.test(shortId) || !publicOrigin(tunnelURL)) throw new Error("Tunnel Worker 注册参数无效。")
   const fetcher = dependencies.fetch || fetch
+  const timeout = AbortSignal.timeout(options.registrationTimeoutMs ?? WORKER_TIMEOUT_MS)
   const response = await fetcher(origin + "/api/tunnel/register", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ shortId, tunnelUrl: tunnelURL }),
     redirect: "error",
-    signal: AbortSignal.timeout(WORKER_TIMEOUT_MS),
+    signal: dependencies.signal ? AbortSignal.any([timeout, dependencies.signal]) : timeout,
   })
-  if (!response.ok) throw new Error("9router Tunnel Worker 注册失败（HTTP " + response.status + "）。")
+  void response.body?.cancel().catch(() => {})
+  if (!response.ok) {
+    const error = new Error("9router Tunnel Worker 注册失败（HTTP " + response.status + "）。")
+    error.retryable = [408, 500, 502, 503, 504].includes(response.status)
+    throw error
+  }
   return response
+}
+
+// Include injected transports in the same deadline. A late reply cannot mutate
+// local ownership even when an embedded transport ignores AbortSignal.
+async function registerMapping(shortId, url, options, dependencies) {
+  const timeout = AbortSignal.timeout(options.registrationTimeoutMs ?? WORKER_TIMEOUT_MS)
+  const signal = dependencies.signal ? AbortSignal.any([timeout, dependencies.signal]) : timeout
+  return abortable(signal, () => dependencies.registerTunnel
+    ? dependencies.registerTunnel(shortId, url, options, signal)
+    : registerTunnelURL(shortId, url, options, { ...dependencies, signal }))
+}
+
+async function retryConnection(stage, connect, dependencies) {
+  const { signal, onRetry } = dependencies
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      return await connect()
+    } catch (error) {
+      const code = error.cause?.code || error.code
+      const temporary = error.retryable || error.name === "TimeoutError" ||
+        ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+      if (!temporary || attempt >= RETRY_DELAYS_MS.length) throw error
+      onRetry?.(stage, attempt + 1, RETRY_DELAYS_MS.length)
+      await (dependencies.sleep || sleep)(RETRY_DELAYS_MS[attempt], undefined, { signal })
+    }
+  }
 }
 
 function publicOrigin(value) {
@@ -202,7 +241,7 @@ async function checkGateway(options = {}, dependencies = {}) {
   const port = resolvePort(options, dependencies.env || process.env)
   const key = await readGatewayKey(options, dependencies.readFile || readFile)
   if (!key) throw new Error("没有找到 Magpie LAN API Key。请先在 Magpie 设置中启用局域网服务。")
-  const models = await fetchModels(localEndpoint(port), key, dependencies.fetch || fetch)
+  const models = await fetchModels(localEndpoint(port), key, dependencies.fetch || fetch, dependencies.signal)
   if (!models.length) throw new Error("Magpie 当前没有可透传的模型。")
   return { port, key, models, modelCount: models.length }
 }
@@ -300,6 +339,9 @@ async function writeStateFile(target, state, dependencies = {}) {
   const safeState = {
     enabled: Boolean(state.enabled),
     url: state.url || "",
+    logName: connectorLogName(state.logName),
+    secondary: savedConnector(state.secondary, state.pid),
+    routePending: Boolean(state.routePending),
     port: state.port || null,
     gatewayPort: state.gatewayPort || null,
     shortId: state.shortId || "",
@@ -317,20 +359,58 @@ async function writeStateFile(target, state, dependencies = {}) {
   await move(temporary, target)
 }
 
-function makeCloudflaredArgs(port) {
-  return ["tunnel", "--url", "http://127.0.0.1:" + port, "--no-autoupdate", "--retries", "99"]
+function cloudflaredEnvironment(options = {}, env = process.env) {
+  const protocol = options.tunnelTransportProtocol || env.TUNNEL_TRANSPORT_PROTOCOL || "auto"
+  if (!["auto", "http2", "quic"].includes(protocol)) throw new Error("隧道传输协议无效。")
+  return { ...env, TUNNEL_TRANSPORT_PROTOCOL: protocol }
+}
+
+function makeCloudflaredArgs(port, configPath) {
+  return ["tunnel", "--url", "http://127.0.0.1:" + port,
+    ...(configPath ? ["--config", configPath] : []),
+    "--no-autoupdate", "--metrics", "127.0.0.1:0", "--retries", "5"]
+}
+
+function connectorLogName(name) {
+  return /^cloudflared-[a-f0-9]{16}\.log$/.test(name) ? name : "cloudflared.log"
+}
+
+// Save the additional process even before it receives a URL. A replacement
+// host may otherwise inherit an invisible cloudflared after a hard exit.
+function savedConnector(connector, activePid) {
+  const pid = connector?.child?.pid ?? connector?.pid
+  if (!Number.isInteger(pid) || pid <= 1 || pid === activePid) return null
+  return {
+    pid, logName:connectorLogName(connector.logName),
+    until:Number.isFinite(connector.until) ? connector.until : 0,
+    url:publicOrigin(connector.url),
+  }
+}
+
+function connectorLogPath(connector) {
+  return path.join(resolveDataDirectory(connector.options), "remote-tunnel", connectorLogName(connector.logName))
+}
+
+async function retireConnector(connector, dependencies = {}) {
+  if (!connector) return
+  if (connector.detached && !connector.exited) await terminateOwnedPid(connector.pid, connector.port, dependencies, connector.configPath)
+  else if (childIsRunning(connector.child)) {
+    try { connector.child.kill() } catch {}
+  }
+  try { await (dependencies.unlink || (await import("node:fs/promises")).unlink)(connectorLogPath(connector)) } catch {}
 }
 
 async function stopTunnel(instanceId, options = {}) {
   const tunnel = tunnels.get(instanceId)
   if (!tunnel) return false
   tunnel.stopping = true
-  tunnels.delete(instanceId)
+  tunnel.routeCheck = null
+  tunnel.monitorController?.abort()
   if (!options.skipMonitorWait && tunnel.monitorPromise) await tunnel.monitorPromise.catch(() => {})
-  if (tunnel.detached) await terminateOwnedPid(tunnel.pid, tunnel.port, options.dependencies)
-  else {
-    try { tunnel.child.kill() } catch {}
-  }
+  if (tunnels.get(instanceId) === tunnel) tunnels.delete(instanceId)
+  await retireConnector(tunnel, options.dependencies)
+  await retireConnector(tunnel.candidate, options.dependencies)
+  await retireConnector(tunnel.draining, options.dependencies)
   if (tunnel.proxy) {
     if (tunnel.proxy.detached) await terminateOwnedProxy(tunnel.proxy.pid, tunnel.proxy.configPath, options.dependencies)
     else {
@@ -338,8 +418,6 @@ async function stopTunnel(instanceId, options = {}) {
     }
     await removeProxyConfig(tunnel.proxy.configPath, options.dependencies)
   }
-  const logDirectory = path.join(resolveDataDirectory(tunnel.options), "remote-tunnel")
-  try { await (options.dependencies?.unlink || (await import("node:fs/promises")).unlink)(path.join(logDirectory, "cloudflared.log")) } catch {}
   if (tunnel.proxy?.logPath) {
     try { await (options.dependencies?.unlink || (await import("node:fs/promises")).unlink)(tunnel.proxy.logPath) } catch {}
   }
@@ -371,9 +449,13 @@ async function commandLineFor(pid, dependencies = {}) {
   }
 }
 
-function ownsTunnelCommandLine(commandLine, port) {
+function ownsTunnelCommandLine(commandLine, port, configPath) {
   if (typeof commandLine !== "string" || !/(?:^|[\\/\s"'])cloudflared(?:\.exe)?(?=$|[\s"'])/i.test(commandLine)) return false
-  const target = commandLine.match(/--url(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i)
+  if (configPath) {
+    const escaped = path.resolve(configPath).replace(/[.*+?^$()|[\]\\]/g, "\\$&")
+    if (!new RegExp("(?:^|\\s)--config(?:=|\\s+)[\"']?" + escaped + "[\"']?(?=$|\\s)").test(commandLine)) return false
+  }
+  const target = commandLine.match(/(?:^|\s)--url(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/i)
   const url = target?.[1] || target?.[2] || target?.[3]
   if (!url || !/(?:^|[\s"'])tunnel(?:$|[\s"'])/i.test(commandLine)) return false
   try {
@@ -384,9 +466,9 @@ function ownsTunnelCommandLine(commandLine, port) {
   }
 }
 
-async function terminateOwnedPid(pid, port, dependencies = {}) {
+async function terminateOwnedPid(pid, port, dependencies = {}, configPath) {
   const commandLine = await commandLineFor(pid, dependencies)
-  if (!ownsTunnelCommandLine(commandLine, port)) return false
+  if (!ownsTunnelCommandLine(commandLine, port, configPath)) return false
   const processId = Number(pid)
   try {
     if ((dependencies.platform || process.platform) === "win32") {
@@ -495,116 +577,147 @@ async function startRemoteProxy(instanceId, gateway, remoteKey, options = {}, de
   }
 }
 
+function tunnelExitError(code, logs) {
+  const tail = String(logs).trim().slice(-1000)
+  const transient = tail.match(/failed to request quick tunnel:.*?\b(EOF|connection reset by peer|connection refused|i\/o timeout|TLS handshake timeout|context deadline exceeded|temporary failure in name resolution)\b/i)
+  if (transient) {
+    const error = new Error("申请 Cloudflare 隧道时连接中断（" + transient[1] + "）。请检查网络或代理后重试。")
+    error.retryable = true
+    return error
+  }
+  return new Error("cloudflared 提前退出（" + (code ?? "signal") + "）。请检查本机网络和隧道日志。")
+}
+
 function startTunnelProcess(instanceId, gateway, proxy, shortId, options = {}, dependencies = {}) {
   if (spawnPromises.has(instanceId)) return spawnPromises.get(instanceId)
   const existing = tunnels.get(instanceId)
   if (existing && !existing.stopping && childIsRunning(existing.child) && childIsRunning(existing.proxy?.child)) return Promise.resolve(existing)
-  const spawn = dependencies.spawn || spawnProcess
-  const resolveBinary = dependencies.resolveCloudflared || resolveCloudflared
-  const readLog = dependencies.readLog || (logPath => readFile(logPath, "utf8"))
-  const dataDir = resolveDataDirectory(options)
-
-  const starting = (async () => {
-    const binary = await resolveBinary(options, dataDir, dependencies.installDependencies)
-    const logDirectory = path.join(dataDir, "remote-tunnel")
-    await mkdir(logDirectory, { recursive: true, mode: 0o700 })
-    await chmod(logDirectory, 0o700)
-    const configPath = path.join(logDirectory, "cloudflared.yml")
-    await writeFile(configPath, "originRequest: {}\n", { mode: 0o600 })
-    await chmod(configPath, 0o600)
-    const logPath = path.join(logDirectory, "cloudflared.log")
-    const logDescriptor = openSync(logPath, "w", 0o600)
-    let child
-    try {
-      await chmod(logPath, 0o600)
-      child = spawn(binary, ["tunnel", "--url", "http://127.0.0.1:" + proxy.port, "--config", configPath, "--no-autoupdate", "--retries", "99"], {
-        detached: true,
-        windowsHide: true,
-        cwd: os.tmpdir(),
-        stdio: ["ignore", logDescriptor, logDescriptor],
-        env: { ...process.env, TUNNEL_TRANSPORT_PROTOCOL: process.env.TUNNEL_TRANSPORT_PROTOCOL || "http2" },
-      })
-    } finally {
-      closeSync(logDescriptor)
-    }
-    const tunnel = { child, options, port: proxy.port, gatewayPort: gateway.port, key: proxy.remoteKey, modelCount: gateway.modelCount, configPath, url: "", shortId, proxy, stopping: false }
-    tunnels.set(instanceId, tunnel)
-
-    return new Promise((resolve, reject) => {
-      let settled = false
-      let outputTail = ""
-      const timeout = setTimeout(() => fail(new Error("Cloudflare Quick Tunnel 启动超时（90 秒）。")), START_TIMEOUT_MS)
-      const fail = error => {
-        if (settled) return
-        settled = true
-        clearTimeout(timeout)
-        if (tunnels.get(instanceId) === tunnel) tunnels.delete(instanceId)
-        try { child.kill() } catch {}
-        reject(error)
-      }
-      child.once("error", fail)
-      child.once("exit", code => {
-        clearTimeout(timeout)
-        if (!settled) {
-          if (tunnels.get(instanceId) === tunnel) tunnels.delete(instanceId)
-          void readFile(logPath, "utf8").then(logs => {
-            fail(new Error("cloudflared 提前退出（" + (code ?? "signal") + "）。" + logs.slice(-1000)))
-          }).catch(() => fail(new Error("cloudflared 提前退出（" + (code ?? "signal") + "）。")))
-        }
-      })
-      const pollOutput = async () => {
-        while (!settled && !tunnel.stopping) {
-          try {
-            outputTail = String(await readLog(logPath)).slice(-8000)
-            const url = tunnelURLFromOutput(outputTail)
-            if (url) {
-              tunnel.url = url
-              settled = true
-              clearTimeout(timeout)
-              child.unref?.()
-              resolve(tunnel)
-              return
-            }
-          } catch {}
-          await new Promise(done => setTimeout(done, 250))
-        }
-      }
-      void pollOutput()
-    })
-  })().finally(() => spawnPromises.delete(instanceId))
-
+  const starting = spawnConnector(instanceId, gateway, proxy, shortId, options, dependencies, false)
+    .finally(() => spawnPromises.delete(instanceId))
   spawnPromises.set(instanceId, starting)
   return starting
 }
 
+async function spawnConnector(instanceId, gateway, proxy, shortId, options, dependencies, candidate) {
+  const spawn = dependencies.spawn || spawnProcess
+  const resolveBinary = dependencies.resolveCloudflared || resolveCloudflared
+  const readLog = dependencies.readLog || readConnectorLog
+  const dataDir = resolveDataDirectory(options)
+  const binary = await resolveBinary(options, dataDir, dependencies.installDependencies)
+  const logDirectory = path.join(dataDir, "remote-tunnel")
+  await mkdir(logDirectory, { recursive: true, mode: 0o700 })
+  await chmod(logDirectory, 0o700)
+  const configPath = path.join(logDirectory, "cloudflared.yml")
+  await writeFile(configPath, "originRequest: {}\n", { mode: 0o600 })
+  await chmod(configPath, 0o600)
+  const logName = candidate ? "cloudflared-" + randomBytes(8).toString("hex") + ".log" : "cloudflared.log"
+  const logPath = path.join(logDirectory, logName)
+  const { signal } = dependencies
+  signal?.throwIfAborted()
+  const logDescriptor = openSync(logPath, "w", 0o600)
+  let child
+  try {
+    await chmod(logPath, 0o600)
+    signal?.throwIfAborted()
+    child = spawn(binary, makeCloudflaredArgs(proxy.port, configPath), {
+      detached: true,
+      windowsHide: true,
+      cwd: os.tmpdir(),
+      stdio: ["ignore", logDescriptor, logDescriptor],
+      env: cloudflaredEnvironment(options),
+    })
+  } finally {
+    closeSync(logDescriptor)
+  }
+  const tunnel = { child, options, logName, port: proxy.port, gatewayPort: gateway.port, key: proxy.remoteKey, modelCount: gateway.modelCount, configPath, url: "", shortId, proxy, stopping: false }
+  if (!candidate) tunnels.set(instanceId, tunnel)
+  else candidate.candidate = tunnel
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timeout = setTimeout(() => fail(new Error("Cloudflare Quick Tunnel 启动超时（90 秒）。")), START_TIMEOUT_MS)
+    const onAbort = () => fail(signal.reason)
+    const finish = () => {
+      settled = true
+      clearTimeout(timeout)
+      signal?.removeEventListener("abort", onAbort)
+    }
+    const fail = error => {
+      if (settled) return
+      finish()
+      if (tunnels.get(instanceId) === tunnel) tunnels.delete(instanceId)
+      void retireConnector(tunnel, dependencies)
+      if (candidate) {
+        candidate.candidate = null
+        candidate.dirty = true
+      }
+      reject(error)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    child.once("error", fail)
+    child.once("exit", async code => {
+      if (settled) return
+      let logs = ""
+      try { logs = await readLog(logPath) } catch {}
+      fail(tunnelExitError(code, logs))
+    })
+    const pollOutput = async () => {
+      try {
+        if (!settled) await writeState(options, tunnelState(candidate || tunnel), dependencies)
+      } catch (error) { return fail(error) }
+      while (!settled && !tunnel.stopping) {
+        try {
+          const outputTail = String(await readLog(logPath))
+          if (settled || tunnel.stopping || !childIsRunning(child)) return
+          const url = tunnelURLFromOutput(outputTail)
+          if (url) {
+            tunnel.url = url
+            tunnel.edgeConnected = null
+            finish()
+            child.unref?.()
+            resolve(tunnel)
+            return
+          }
+        } catch {}
+        await new Promise(done => setTimeout(done, 250))
+      }
+    }
+    void pollOutput()
+  })
+}
+
 async function createTunnel(instanceId, gateway, options = {}, dependencies = {}) {
+  const state = await readState(options, dependencies.readFile || readFile)
+  const shortId = state?.shortId || createShortId(dependencies.randomInt || randomInt)
+  const workerURL = configuredWorkerURL(options)
   const remoteKey = await getOrCreateRemoteKey(options, dependencies)
+  dependencies.signal?.throwIfAborted()
   const proxy = await (dependencies.startProxy || startRemoteProxy)(instanceId, gateway, remoteKey, options, dependencies)
   try {
-    const state = await readState(options, dependencies.readFile || readFile)
-    const shortId = state?.shortId || createShortId(dependencies.randomInt || randomInt)
-    const tunnel = await startTunnelProcess(instanceId, gateway, proxy, shortId, options, dependencies)
-    const workerURL = configuredWorkerURL(options)
+    dependencies.signal?.throwIfAborted()
+    // A host can disappear while cloudflared is still requesting its first URL.
+    // Record the owned proxy now so the next host can clean it up before retrying.
+    await writeState(options, {
+      enabled: true, shortId, workerURL, gatewayPort: gateway.port,
+      proxyPid: proxy.child.pid, proxyPort: proxy.port, proxyConfigPath: proxy.configPath,
+    }, dependencies)
+    // cloudflared's own --retries only applies after it has obtained a tunnel.
+    const tunnel = await retryConnection("申请 Cloudflare 隧道", () => {
+      if (!childIsRunning(proxy.child)) throw new Error("远程鉴权代理提前退出。")
+      return startTunnelProcess(instanceId, gateway, proxy, shortId, options, dependencies)
+    }, dependencies)
     const publicURL = shortPublicURL(shortId, workerURL)
     if (!publicURL) throw new Error("9router Tunnel Worker 没有可用的公开短地址域名。")
-    await (dependencies.registerTunnel
-      ? dependencies.registerTunnel(shortId, tunnel.url, options)
-      : registerTunnelURL(shortId, tunnel.url, options, dependencies))
+    await retryConnection("注册短地址", () => {
+      if (!childIsRunning(tunnel.child)) throw new Error("Cloudflare 隧道在注册前已退出。")
+      return registerMapping(shortId, tunnel.url, options, dependencies)
+    }, dependencies)
+    dependencies.signal?.throwIfAborted()
+    if (!childIsRunning(tunnel.child) || !childIsRunning(proxy.child)) throw new Error("隧道或本机代理在注册时已退出。")
     tunnel.publicURL = publicURL
     tunnel.workerURL = workerURL
-    await writeState(options, {
-      enabled: true,
-      url: tunnel.url,
-      port: tunnel.port,
-      gatewayPort: gateway.port,
-      shortId,
-      pid: tunnel.child.pid,
-      configPath: tunnel.configPath,
-      proxyPid: proxy.child.pid,
-      proxyPort: proxy.port,
-      proxyConfigPath: proxy.configPath,
-      workerURL,
-    }, dependencies)
+    await writeState(options, tunnelState(tunnel), dependencies)
     // A newly registered 9router short hostname can return Cloudflare 530
     // while its route propagates. Do not hold Magpie's sign-in request on
     // that external propagation. Tests and embedded hosts can still ask
@@ -620,7 +733,7 @@ async function createTunnel(instanceId, gateway, options = {}, dependencies = {}
       try { proxy.child.kill() } catch {}
       await removeProxyConfig(proxy.configPath, dependencies)
     }
-    await writeState(options, { enabled: false }, dependencies)
+    await writeState(options, { enabled: false, shortId, workerURL }, dependencies)
     throw error
   }
 }
@@ -629,8 +742,8 @@ async function waitForTunnel(tunnel, options = {}, dependencies = {}) {
   const fetcher = dependencies.fetch || fetch
   const deadline = Date.now() + (options.healthTimeoutMs || 60_000)
   const workerURL = configuredWorkerURL(options)
-  let registeredTunnelURL = ""
-  let registeredPublicURL = ""
+  let registeredTunnelURL = tunnel.workerURL === workerURL ? tunnel.url : ""
+  let registeredPublicURL = tunnel.publicURL || ""
   let lastError
   while (Date.now() < deadline) {
     if (tunnel.stopping || !childIsRunning(tunnel.child) || !childIsRunning(tunnel.proxy.child)) {
@@ -642,8 +755,7 @@ async function waitForTunnel(tunnel, options = {}, dependencies = {}) {
       if (!publicURL) throw new Error("9router Tunnel Worker 没有可用的公开短地址域名。")
       const tunnelURL = tunnel.url
       if (registeredTunnelURL !== tunnel.url || registeredPublicURL !== publicURL) {
-        if (dependencies.registerTunnel) await dependencies.registerTunnel(tunnel.shortId, tunnelURL, options)
-        else await registerTunnelURL(tunnel.shortId, tunnelURL, options, dependencies)
+        await registerMapping(tunnel.shortId, tunnelURL, options, dependencies)
         registeredTunnelURL = tunnelURL
         registeredPublicURL = publicURL
       }
@@ -665,54 +777,214 @@ async function waitForTunnel(tunnel, options = {}, dependencies = {}) {
   throw new Error("Cloudflare 公网入口未能通过模型接口验证。" + (lastError ? " 最近错误：" + lastError.message : ""))
 }
 
-async function monitorTunnelURL(instanceId, tunnel, options = {}, dependencies = {}) {
-  const readLog = dependencies.readLog || (logPath => readFile(logPath, "utf8"))
-  const register = dependencies.registerTunnel || ((shortId, url, currentOptions) => registerTunnelURL(shortId, url, currentOptions, dependencies))
-  let registeredURL = tunnel.url
-  let registeredPublicURL = tunnel.publicURL
-  let registeredWorkerURL = configuredWorkerURL(options)
-  const state = {
-    enabled: true,
-    port: tunnel.port,
-    gatewayPort: tunnel.gatewayPort,
-    shortId: tunnel.shortId,
-    pid: tunnel.child.pid,
-    configPath: tunnel.configPath,
-    proxyPid: tunnel.proxy.child.pid,
-    proxyPort: tunnel.proxy.port,
-    proxyConfigPath: tunnel.proxy.configPath,
-    workerURL: configuredWorkerURL(options),
+function tunnelState(tunnel) {
+  return {
+    enabled: true, url: tunnel.url, port: tunnel.port, gatewayPort: tunnel.gatewayPort,
+    shortId: tunnel.shortId, pid: tunnel.child.pid, configPath: tunnel.configPath,
+    proxyPid: tunnel.proxy.child.pid, proxyPort: tunnel.proxy.port,
+    proxyConfigPath: tunnel.proxy.configPath, workerURL: tunnel.workerURL || configuredWorkerURL(tunnel.options), logName: tunnel.logName,
+    secondary: savedConnector(tunnel.candidate || tunnel.draining, tunnel.child.pid),
+    routePending: tunnel.routePending,
   }
-  while (!tunnel.stopping && childIsRunning(tunnel.child) && childIsRunning(tunnel.proxy.child)) {
-    if (tunnel.detached) {
-      const tunnelCommandLine = await commandLineFor(tunnel.pid, dependencies)
-      const proxyCommandLine = await commandLineFor(tunnel.proxy.pid, dependencies)
-      if (!ownsTunnelCommandLine(tunnelCommandLine, tunnel.port) ||
-          !ownsProxyCommandLine(proxyCommandLine, tunnel.proxy.configPath, dependencies.platform || process.platform)) break
+}
+
+async function sampleEdge(connector, dependencies) {
+  if (connector.exited || !childIsRunning(connector.child)) {
+    updateEdge(connector, {ready:false, error:"隧道进程已退出"})
+    return ""
+  }
+  const readLog = dependencies.readLog || readConnectorLog
+  const log = await readLog(connectorLogPath(connector)).catch(() => "")
+  const status = await edgeStatus(connector, log, dependencies.fetch, dependencies.signal)
+  if (!connector.stopping && !dependencies.signal.aborted) {
+    updateEdge(connector, childIsRunning(connector.child) ? status : {ready:false, error:"隧道进程已退出"})
+  }
+  return log
+}
+
+function canRepair(tunnel, dependencies) {
+  return !tunnel.stopping && !dependencies.signal.aborted && childIsRunning(tunnel.proxy.child)
+}
+
+async function registerRoute(tunnel, url, options, dependencies) {
+  if (!canRepair(tunnel, dependencies)) return
+  await registerMapping(tunnel.shortId, url, options, dependencies)
+}
+
+// Keep a single logical tunnel and proxy throughout recovery. A candidate owns
+// only its connector and log. It never appears in the instance map or status API.
+async function prepareReplacement(instanceId, tunnel, options, dependencies) {
+  const gateway = {port:tunnel.gatewayPort, modelCount:tunnel.modelCount}
+  const next = await spawnConnector(instanceId, gateway, tunnel.proxy, tunnel.shortId, options, dependencies, tunnel)
+  const deadline = Date.now() + (options.healthTimeoutMs || 60000)
+  while (canRepair(tunnel, dependencies) && childIsRunning(next.child) && Date.now() < deadline) {
+    await sampleEdge(next, dependencies)
+    if (tunnel.edgeConnected !== false) return
+    if (next.edgeConnected && !await probePublicRoute(next.url, dependencies.fetch, dependencies.signal)) {
+      // Recheck both after the public request. A late success must not replace
+      // an already recovered connector or publish a now-unready candidate.
+      await Promise.all([sampleEdge(tunnel, dependencies), sampleEdge(next, dependencies)])
+      if (tunnel.edgeConnected !== false || !next.edgeConnected || !canRepair(tunnel, dependencies)) return
+      next.verified = true
+      return
     }
-    try {
-      const logPath = path.join(resolveDataDirectory(options), "remote-tunnel", "cloudflared.log")
-      const newestURL = tunnelURLFromOutput(await readLog(logPath))
-      if (newestURL) tunnel.url = newestURL
-      const workerURL = configuredWorkerURL(options)
-      const publicURL = shortPublicURL(tunnel.shortId, workerURL)
-      if (tunnel.url !== registeredURL || publicURL !== registeredPublicURL || workerURL !== registeredWorkerURL) {
-        if (tunnel.stopping) break
-        await register(tunnel.shortId, tunnel.url, options)
-        if (tunnel.stopping) break
-        registeredURL = tunnel.url
-        registeredPublicURL = publicURL
-        registeredWorkerURL = workerURL
-        tunnel.publicURL = publicURL
-        tunnel.workerURL = workerURL
-        state.url = tunnel.url
-        state.workerURL = configuredWorkerURL(options)
-        await writeState(options, state, dependencies)
-      }
-    } catch {}
-    await new Promise(resolve => setTimeout(resolve, options.monitorIntervalMs || 1000))
+    await sleep(Math.min(options.monitorIntervalMs || 1000, 1000), undefined, {signal:dependencies.signal})
   }
-  if (!tunnel.stopping) await stopTunnel(instanceId, { ...options, skipMonitorWait: true, dependencies })
+}
+
+async function discardCandidate(tunnel, dependencies) {
+  const candidate = tunnel.candidate
+  tunnel.candidate = null
+  tunnel.dirty = true
+  await retireConnector(candidate, dependencies)
+}
+
+async function promoteCandidate(tunnel, options, dependencies) {
+  const next = tunnel.candidate
+  // Persist the uncertain interval *before* the request. After a crash the
+  // next owner must confirm one mapping before retiring the other connector.
+  const pending = tunnel.routePending
+  if (next.needsProbe) {
+    if (!ownsTunnelCommandLine(await commandLineFor(next.pid, dependencies), next.port, next.configPath) ||
+        await probePublicRoute(next.url, dependencies.fetch, dependencies.signal)) {
+      await discardCandidate(tunnel, dependencies)
+      return false
+    }
+    next.needsProbe = false
+  }
+  tunnel.routePending = true
+  await writeState(options, tunnelState(tunnel), dependencies)
+  await Promise.all([sampleEdge(tunnel, dependencies), sampleEdge(next, dependencies)])
+  if (!canRepair(tunnel, dependencies)) return
+  if (!next.edgeConnected || !childIsRunning(next.child) || tunnel.edgeConnected !== false) {
+    tunnel.routePending = pending
+    if (pending && tunnel.edgeConnected && next.edgeConnected) return
+    await discardCandidate(tunnel, dependencies)
+    return false
+  }
+  try {
+    await registerRoute(tunnel, next.url, options, dependencies)
+  } catch (error) {
+    // A definite refusal cannot have switched the mapping. For timeouts and
+    // transient failures keep the same pair and retry after backoff.
+    if (error.retryable === false && !pending) {
+      tunnel.routePending = false
+      await discardCandidate(tunnel, dependencies)
+    }
+    throw error
+  }
+  if (!canRepair(tunnel, dependencies)) return
+  await sampleEdge(next, dependencies)
+  if (!canRepair(tunnel, dependencies)) return
+  if (!next.edgeConnected || !childIsRunning(next.child)) {
+    await discardCandidate(tunnel, dependencies)
+    return false
+  }
+  const old = { child:tunnel.child, pid:tunnel.pid, detached:tunnel.detached, exited:tunnel.exited, port:tunnel.port, configPath:tunnel.configPath,
+    options:tunnel.options, logName:tunnel.logName, until:Date.now() + (options.drainMs ?? 60000) }
+  tunnel.candidate = null
+  tunnel.draining = old
+  Object.assign(tunnel, {
+    child:next.child, pid:next.child.pid, detached:next.detached || false, exited:false,
+    url:next.url, logName:next.logName, metricsPort:next.metricsPort, configPath:next.configPath,
+    workerURL:configuredWorkerURL(options), publicURL:shortPublicURL(tunnel.shortId, configuredWorkerURL(options)),
+    routeCheck:null, dirty:true, routePending:false,
+  })
+  updateEdge(tunnel, {ready:true, error:""})
+  return true
+}
+
+async function monitorTunnelURL(instanceId, tunnel, options = {}, dependencies = {}) {
+  const controller = tunnel.monitorController = new AbortController()
+  const signal = controller.signal
+  const deps = { ...dependencies, signal }
+  let failures = 0
+  let retryAt = 0
+  const backoff = () => {
+    retryAt = Date.now() + Math.min(60000, (options.recoveryRetryMs ?? 5000) * 2 ** Math.min(failures++, 4))
+  }
+  let preparing
+  let preparationController
+  let ownershipAt = 0
+  try {
+    while (canRepair(tunnel, deps)) {
+      try {
+        if ((tunnel.detached || tunnel.proxy.detached) && Date.now() >= ownershipAt) {
+          ownershipAt = Date.now() + 5000
+          if (tunnel.proxy.detached && !ownsProxyCommandLine(await commandLineFor(tunnel.proxy.pid, deps),
+              tunnel.proxy.configPath, deps.platform || process.platform)) break
+          if (tunnel.detached && !ownsTunnelCommandLine(await commandLineFor(tunnel.pid, deps), tunnel.port, tunnel.configPath)) tunnel.exited = true
+        }
+        const log = await sampleEdge(tunnel, deps)
+        if (!canRepair(tunnel, deps)) break
+        if (tunnel.draining && (tunnel.draining.exited || tunnel.draining.until <= Date.now() || !childIsRunning(tunnel.draining.child))) {
+          await retireConnector(tunnel.draining, deps)
+          tunnel.draining = null
+          tunnel.dirty = true
+        }
+        if (preparing && tunnel.edgeConnected !== false) preparationController.abort()
+        if (!preparing && tunnel.routePending && tunnel.edgeConnected && Date.now() >= retryAt) {
+          // The original came back while the Worker result was unknown. Confirm
+          // the original once, then allow time for previously routed requests.
+          await registerRoute(tunnel, tunnel.url, options, deps)
+          if (!canRepair(tunnel, deps)) break
+          if (tunnel.candidate) {
+            tunnel.draining = tunnel.candidate
+            tunnel.draining.until = Date.now() + (options.drainMs ?? 60000)
+            tunnel.candidate = null
+          }
+          Object.assign(tunnel, {routePending:false, dirty:true, routeCheck:null})
+        } else if (!preparing && tunnel.candidate) {
+          if (!tunnel.candidate.verified || (!tunnel.routePending && tunnel.edgeConnected !== false)) {
+            await discardCandidate(tunnel, deps)
+          } else if (Date.now() >= retryAt && tunnel.edgeConnected === false) {
+            if (await promoteCandidate(tunnel, options, deps) === false) backoff()
+          }
+        } else if (!preparing && Date.now() >= retryAt && !tunnel.dirty) {
+          const dead = tunnel.exited || !childIsRunning(tunnel.child)
+          if (tunnel.edgeConnected === false && (dead || Date.now() - tunnel.edgeSince >= (options.edgeReconnectGraceMs ?? 12000))) {
+            if (tunnel.draining) {
+              await retireConnector(tunnel.draining, deps)
+              tunnel.draining = null
+            }
+            if (!canRepair(tunnel, deps)) break
+            preparationController = new AbortController()
+            const preparationSignal = AbortSignal.any([signal, preparationController.signal])
+            preparing = prepareReplacement(instanceId, tunnel, options, { ...deps, signal:preparationSignal })
+              .then(() => { if (!tunnel.candidate?.verified) backoff() }, backoff)
+              .finally(() => { preparing = null })
+          } else if (tunnel.edgeConnected) {
+            const workerURL = configuredWorkerURL(options)
+            const publicURL = shortPublicURL(tunnel.shortId, workerURL)
+            const url = tunnelURLFromOutput(log.split("\n").filter(line =>
+              /(?:INF\s+\||^Registered tunnel connection https:)/.test(line)).join("\n")) || tunnel.url
+            if (publicURL && (url !== tunnel.url || publicURL !== tunnel.publicURL || workerURL !== tunnel.workerURL)) {
+              await registerRoute(tunnel, url, options, deps)
+              if (!canRepair(tunnel, deps)) break
+              Object.assign(tunnel, {url, publicURL, workerURL, routeCheck:null, dirty:true})
+            }
+            failures = 0
+          }
+        }
+        if (tunnel.dirty && canRepair(tunnel, deps)) {
+          await writeState(options, tunnelState(tunnel), deps)
+          tunnel.dirty = false
+        }
+      } catch (error) {
+        backoff()
+        if (error.retryable === false) retryAt = Date.now() + 60000
+      }
+      await sleep(options.monitorIntervalMs || 1000, undefined, {signal})
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error
+  } finally {
+    controller.abort()
+    await preparing
+    if (!tunnel.stopping && tunnels.get(instanceId) === tunnel) {
+      await stopTunnel(instanceId, { skipMonitorWait:true, dependencies })
+    }
+  }
 }
 
 function startTunnelMonitor(instanceId, tunnel, options = {}, dependencies = {}) {
@@ -725,35 +997,37 @@ function startTunnelMonitor(instanceId, tunnel, options = {}, dependencies = {})
 }
 
 async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
+  if (disablePromises.has(instanceId)) return null
   const active = tunnels.get(instanceId)
-  if (active && !active.stopping && childIsRunning(active.child) && childIsRunning(active.proxy.child)) {
-    const previousWorkerURL = active.workerURL || configuredWorkerURL(options)
-    const currentWorkerURL = configuredWorkerURL(options)
-    if (previousWorkerURL !== currentWorkerURL) {
-      try {
-        if (dependencies.registerTunnel) await dependencies.registerTunnel(active.shortId, active.url, options)
-        else await registerTunnelURL(active.shortId, active.url, options, dependencies)
-        active.publicURL = shortPublicURL(active.shortId, currentWorkerURL)
-        active.workerURL = currentWorkerURL
-        await writeState(options, {
-          enabled: true,
-          url: active.url,
-          port: active.port,
-          gatewayPort: active.gatewayPort,
-          shortId: active.shortId,
-          pid: active.child.pid,
-          configPath: active.configPath,
-          proxyPid: active.proxy.pid,
-          proxyPort: active.proxy.port,
-          proxyConfigPath: active.proxy.configPath,
-          workerURL: currentWorkerURL,
-        }, dependencies)
-      } catch {
-        return null
-      }
-    }
-    return active
+  if (active && !active.stopping && childIsRunning(active.proxy.child) &&
+      (active.monitorPromise || childIsRunning(active.child))) return active
+  if (active || enablePromises.has(instanceId) && !adopting.has(instanceId)) return null
+  if (adopting.has(instanceId)) return adopting.get(instanceId)
+  const pending = adoptConnector(instanceId, options, dependencies).finally(() => adopting.delete(instanceId))
+  adopting.set(instanceId, pending)
+  return pending
+}
+
+async function savedSecondary(state, options, dependencies) {
+  const saved = savedConnector(state?.secondary, state?.pid)
+  if (!saved || !state.port || saved.logName === connectorLogName(state.logName)) return null
+  const command = await commandLineFor(saved.pid, dependencies)
+  if (!state.configPath || !ownsTunnelCommandLine(command, state.port, state.configPath)) return null
+  return { ...saved, options, child:{pid:saved.pid, exitCode:null}, port:state.port,
+    configPath:state.configPath, detached:true }
+}
+
+async function cleanupStateProcesses(state, options, dependencies) {
+  const secondary = await savedSecondary(state, options, dependencies)
+  if (secondary) await retireConnector(secondary, dependencies)
+  if (state?.pid && state.port) await terminateOwnedPid(state.pid, state.port, dependencies, state.configPath)
+  if (state?.proxyPid && state.proxyConfigPath) {
+    await terminateOwnedProxy(state.proxyPid, state.proxyConfigPath, dependencies)
+    await removeProxyConfig(state.proxyConfigPath, dependencies)
   }
+}
+
+async function adoptConnector(instanceId, options, dependencies) {
   const state = await readState(options, dependencies.readFile || readFile)
   if (!state?.enabled || !Number.isInteger(state.port) || !Number.isInteger(state.pid) || !state.url ||
       !Number.isInteger(state.proxyPort) || !Number.isInteger(state.proxyPid) || !state.proxyConfigPath || !state.shortId) return null
@@ -764,7 +1038,10 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
   let url = publicOrigin(state.url)
   if (!url) return null
   const commandLine = await commandLineFor(state.pid, dependencies)
-  if (!ownsTunnelCommandLine(commandLine, state.port)) return null
+  const exited = !ownsTunnelCommandLine(commandLine, state.port, state.configPath)
+  // A dead connector alone does not invalidate a live, owned proxy. Resume
+  // recovery in place, including a verified candidate from the previous host.
+  if (state.port !== state.proxyPort) return null
   const proxyCommandLine = await commandLineFor(state.proxyPid, dependencies)
   if (!ownsProxyCommandLine(proxyCommandLine, state.proxyConfigPath, dependencies.platform || process.platform)) return null
   const remoteKey = await readRemoteKey(options, dependencies)
@@ -773,9 +1050,8 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
     const publicURL = shortPublicURL(state.shortId, configuredWorkerURL(options))
     if (!publicURL) return null
     const storedWorkerURL = state.workerURL || configuredWorkerURL(options)
-    if (storedWorkerURL !== configuredWorkerURL(options)) {
-      if (dependencies.registerTunnel) await dependencies.registerTunnel(state.shortId, url, options)
-      else await registerTunnelURL(state.shortId, url, options, dependencies)
+    if (!exited && storedWorkerURL !== configuredWorkerURL(options)) {
+      await registerMapping(state.shortId, url, options, dependencies)
       await writeState(options, { ...state, enabled: true, workerURL: configuredWorkerURL(options) }, dependencies)
     }
     const proxy = {
@@ -795,6 +1071,9 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
       key: remoteKey,
       modelCount: gateway.modelCount,
       configPath: state.configPath,
+      logName: connectorLogName(state.logName),
+      exited,
+      edgeConnected: null,
       url,
       publicURL: shortPublicURL(state.shortId, configuredWorkerURL(options)),
       workerURL: configuredWorkerURL(options),
@@ -803,6 +1082,18 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
       stopping: false,
       detached: true,
     }
+    const secondary = await savedSecondary(state, options, dependencies)
+    tunnel.routePending = Boolean(state.routePending)
+    if (secondary && tunnel.routePending && secondary.url) {
+      // The previous host may have lost the acknowledgement. Keep both
+      // connectors until either the original or the candidate is confirmed.
+      tunnel.candidate = secondary
+      secondary.verified = true
+      secondary.needsProbe = true
+    } else if (secondary) {
+      tunnel.draining = secondary
+    } else if (state.secondary) tunnel.dirty = true
+    dependencies.signal?.throwIfAborted()
     tunnels.set(instanceId, tunnel)
     void startTunnelMonitor(instanceId, tunnel, options, dependencies)
     return tunnel
@@ -812,24 +1103,34 @@ async function resumeTunnel(instanceId, options = {}, dependencies = {}) {
 }
 
 async function enableTunnel(instanceId, options = {}, dependencies = {}) {
+  if (disablePromises.has(instanceId)) await disablePromises.get(instanceId)
   if (enablePromises.has(instanceId)) return enablePromises.get(instanceId)
-  const enabling = performEnableTunnel(instanceId, options, dependencies).finally(() => enablePromises.delete(instanceId))
+  const controller = new AbortController()
+  enableControllers.set(instanceId, controller)
+  const signal = dependencies.signal ? AbortSignal.any([controller.signal, dependencies.signal]) : controller.signal
+  const enabling = performEnableTunnel(instanceId, options, {...dependencies, signal}).finally(() => {
+    enablePromises.delete(instanceId)
+    enableControllers.delete(instanceId)
+  })
   enablePromises.set(instanceId, enabling)
   return enabling
 }
 
 async function disableTunnel(instanceId, options = {}, dependencies = {}) {
-  const tunnel = await resumeTunnel(instanceId, options, dependencies)
-  if (tunnel) {
-    await stopTunnel(instanceId, { dependencies })
-    return
-  }
+  if (disablePromises.has(instanceId)) return disablePromises.get(instanceId)
+  enableControllers.get(instanceId)?.abort()
+  const stopping = performDisableTunnel(instanceId, options, dependencies).finally(() => disablePromises.delete(instanceId))
+  disablePromises.set(instanceId, stopping)
+  return stopping
+}
+
+async function performDisableTunnel(instanceId, options, dependencies) {
+  // Serialize with both automatic startup and a concurrent status-page adoption.
+  // Neither operation may publish an enabled state after stop has returned.
+  await Promise.allSettled([enablePromises.get(instanceId), adopting.get(instanceId)])
+  if (await stopTunnel(instanceId, { dependencies })) return
   const state = await readState(options, dependencies.readFile || readFile)
-  if (state?.pid && state.port) await terminateOwnedPid(state.pid, state.port, dependencies)
-  if (state?.proxyPid && state.proxyConfigPath) {
-    await terminateOwnedProxy(state.proxyPid, state.proxyConfigPath, dependencies)
-    await removeProxyConfig(state.proxyConfigPath, dependencies)
-  }
+  await cleanupStateProcesses(state, options, dependencies)
   await writeState(options, { enabled: false, shortId: state?.shortId, workerURL: state?.workerURL || configuredWorkerURL(options) }, dependencies)
 }
 
@@ -837,12 +1138,11 @@ async function performEnableTunnel(instanceId, options = {}, dependencies = {}) 
   const resumed = await resumeTunnel(instanceId, options, dependencies)
   if (resumed) return resumed
   const stale = await readState(options, dependencies.readFile || readFile)
-  if (stale?.pid && stale.port) await terminateOwnedPid(stale.pid, stale.port, dependencies)
-  if (stale?.proxyPid && stale.proxyConfigPath) {
-    await terminateOwnedProxy(stale.proxyPid, stale.proxyConfigPath, dependencies)
-    await removeProxyConfig(stale.proxyConfigPath, dependencies)
-  }
+  dependencies.signal.throwIfAborted()
+  await cleanupStateProcesses(stale, options, dependencies)
+  dependencies.signal.throwIfAborted()
   const gateway = await checkGateway(options, dependencies)
+  dependencies.signal.throwIfAborted()
   const tunnel = await (dependencies.createTunnel || createTunnel)(instanceId, gateway, options, dependencies)
   void startTunnelMonitor(instanceId, tunnel, options, dependencies)
   return tunnel
@@ -942,7 +1242,11 @@ export { RemoteTunnelServer }
 
 function stopOwnedChildrenOnExit(activeTunnels = tunnels.values(), kill = process.kill) {
   for (const tunnel of activeTunnels) {
-    for (const child of [tunnel.child, tunnel.proxy?.child]) {
+    for (const owner of [tunnel, tunnel.candidate, tunnel.draining, tunnel.proxy]) {
+      // Adopted PIDs may have been reused or acquired by the incoming host.
+      // Only signal children spawned by this process on synchronous exit.
+      if (!owner || owner.exited || owner.detached) continue
+      const {child} = owner
       if (!childIsRunning(child) || !Number.isInteger(Number(child.pid)) || Number(child.pid) <= 1) continue
       try { kill(Number(child.pid), "SIGTERM") } catch {}
     }
@@ -986,6 +1290,7 @@ export const _internal = {
   terminateOwnedProxy,
   startRemoteProxy,
   createTunnel,
+  cloudflaredEnvironment,
   makeCloudflaredArgs,
   writeState,
   startTunnelProcess,

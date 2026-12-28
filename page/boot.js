@@ -39,17 +39,32 @@
   // remains on the control page. Returning to the plugin page lets Magpie
   // run its normal pageHost warm-up and start a fresh service.
   service.searchParams.set("_magpie_page", pageURL);
+  // Navigating to the service replaces the document that received the host theme.
+  // Pass only appearance settings in the fragment, outside the HTTP request.
+  const theme = window.magpie?.theme;
+  if (typeof theme?.dark === "boolean" && !service.hash) {
+    const style = new URLSearchParams({ theme: theme.dark ? "dark" : "light" });
+    if (theme.wall) style.set("wall", "1");
+    for (const name of ["bg", "fg", "muted", "line", "pane", "card", "accent", "accent-soft", "font", "code"]) {
+      const value = theme.tokens?.[name];
+      if (typeof value === "string" && value.length <= 300) style.set(name, value);
+    }
+    service.hash = style.toString();
+  }
   const params = typeof URLSearchParams === "function" ? new URLSearchParams(location.search) : null;
   const retry = Number(params?.get("_magpie_retry") || 0);
   service.searchParams.set("_magpie_retry", Number.isInteger(retry) && retry > 0 ? String(retry) : "0");
   const target = service.href;
   const said = document.getElementById("said");
+  // The fallback meta refresh targets the default port and drops the host return URL.
+  document.getElementById("go")?.remove();
   let attempts = 0;
   const navigate = () => {
     attempts += 1;
     setTimeout(() => {
-      if (attempts < 3) navigate();
-      else if (said) said.textContent = "未能打开控制服务，请稍候重试。";
+      if (attempts === 3 && said) said.textContent = "正在等待插件控制服务恢复…";
+      if (attempts < 12) navigate();
+      else if (said) said.textContent = "未能打开控制服务，请重新打开远程透传页面。";
     }, 3000);
     try { location.replace(target); } catch {}
   };

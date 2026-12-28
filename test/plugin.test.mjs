@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { EventEmitter } from "node:events"
+import { setTimeout as sleep } from "node:timers/promises"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
@@ -73,6 +74,12 @@ test("extracts only public Quick Tunnel addresses", () => {
   assert.equal(_internal.publicOrigin("http://clean-fox.trycloudflare.com"), "")
   assert.equal(_internal.publicOrigin("https://user:pass@clean-fox.trycloudflare.com"), "")
   assert.equal(_internal.tunnelURLFromOutput("level=info url=https://api.trycloudflare.com https://clean-fox.trycloudflare.com"), "https://clean-fox.trycloudflare.com")
+})
+
+test("lets cloudflared choose its transport unless the host explicitly overrides it", () => {
+  assert.equal(_internal.cloudflaredEnvironment({}, { PATH: "/bin" }).TUNNEL_TRANSPORT_PROTOCOL, "auto")
+  assert.equal(_internal.cloudflaredEnvironment({ tunnelTransportProtocol: "quic" }, { PATH: "/bin" }).TUNNEL_TRANSPORT_PROTOCOL, "quic")
+  assert.equal(_internal.cloudflaredEnvironment({}, { PATH: "/bin", TUNNEL_TRANSPORT_PROTOCOL: "http2" }).TUNNEL_TRANSPORT_PROTOCOL, "http2")
 })
 
 test("builds and registers the 9router short tunnel URL", async () => {
@@ -517,6 +524,80 @@ test("starts and verifies a simulated tunnel without exposing its key through it
   }
 })
 
+test("reconnects a live tunnel after an edge disconnect while preserving its short address and proxy key", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-edge-recovery-"))
+  const options = {
+    dataDir,
+    gatewayPort: 3452,
+    gatewayKey: "gateway-test",
+    remoteKey: "remote-test-key",
+    workerURL: "https://abc-tunnel.us",
+    edgeReconnectGraceMs: 0,
+    monitorIntervalMs: 1,
+    recoveryRetryMs: 1,
+  }
+  let launches = 0
+  let proxyStarts = 0
+  let log = "Registered tunnel connection https://silver-fern.trycloudflare.com"
+  const registrations = []
+  const spawn = () => {
+    const child = new EventEmitter()
+    child.pid = 94100 + ++launches
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = () => {
+      if (child.exitCode !== null) return true
+      child.exitCode = 0
+      child.signalCode = "SIGTERM"
+      child.emit("exit", 0)
+      return true
+    }
+    child.unref = () => {}
+    return child
+  }
+  const dependencies = {
+    spawn,
+    resolveCloudflared: async () => "/fake/cloudflared",
+    readLog: async file => file.endsWith("cloudflared.log") ? log : "Registered tunnel connection https://quiet-river.trycloudflare.com",
+    fetch: async () => Response.json({error:"Remote Magpie key required"}, {status:401}),
+    startProxy: async () => {
+      proxyStarts++
+      return {
+        child: { pid: 94099, exitCode: null, signalCode: null, kill() { this.exitCode = 0 } },
+        pid: 94099,
+        port: 4202,
+        configPath: path.join(dataDir, "proxy.json"),
+        remoteKey: "remote-test-key",
+      }
+    },
+    registerTunnel: async (shortId, url) => { registrations.push({ shortId, url }) },
+  }
+  try {
+    await _internal.writeState(options, { enabled: true, shortId: "bbbbbb" })
+    const initial = await _internal.createTunnel("edge-recovery", { port: 3452, key: "gateway-test", modelCount: 1 }, options, dependencies)
+    log = "Lost connection with the edge"
+    const monitor = _internal.monitorTunnelURL("edge-recovery", initial, options, dependencies)
+    initial.monitorPromise = monitor
+    const deadline = Date.now() + 3000
+    while ((await _internal.readState(options))?.pid !== 94102 && Date.now() < deadline) await sleep(5)
+    assert.equal(proxyStarts, 1)
+    assert.equal(launches, 2)
+    assert.deepEqual(registrations, [
+      { shortId: "bbbbbb", url: "https://silver-fern.trycloudflare.com" },
+      { shortId: "bbbbbb", url: "https://quiet-river.trycloudflare.com" },
+    ])
+    const active = await _internal.resumeTunnel("edge-recovery", options, dependencies)
+    assert.equal(active.publicURL, "https://rbbbbbb.abc-tunnel.us")
+    assert.equal(active.key, "remote-test-key")
+    assert.equal(JSON.parse(await readFile(path.join(dataDir, "remote-tunnel", "state.json"))).shortId, "bbbbbb")
+    await _internal.stopTunnel("edge-recovery", { persist: false })
+    await monitor
+  } finally {
+    await _internal.stopTunnel("edge-recovery", {persist:false})
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test("completes enable after Worker registration without waiting for short-host propagation", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-async-enable-"))
   const process = new EventEmitter()
@@ -557,11 +638,61 @@ test("completes enable after Worker registration without waiting for short-host 
   }
 })
 
-test("cleans up a proxy if tunnel startup fails before cloudflared exists", async () => {
+test("retries a Quick Tunnel EOF and Worker outage with the same proxy and address", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-retry-"))
+  const options = { dataDir, remoteKey: "remote-test" }
+  const gateway = { port: 3452, key: "gateway-test", modelCount: 1 }
+  let launches = 0
+  let registrations = 0
+  let proxies = 0
+  const delays = []
+  const dependencies = {
+    startProxy: async () => {
+      proxies++
+      return { child: { pid: 32100, exitCode: null, kill() { this.exitCode = 0 } }, port: 4000 }
+    },
+    resolveCloudflared: async () => "/fake/cloudflared",
+    spawn: () => {
+      const child = new EventEmitter()
+      child.pid = 32101 + launches++
+      child.exitCode = null
+      child.kill = () => { child.exitCode = 0 }
+      if (launches === 1) queueMicrotask(() => {
+        child.exitCode = 1
+        child.emit("exit", 1)
+      })
+      return child
+    },
+    readLog: async () => launches === 1
+      ? 'failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": EOF'
+      : "Registered tunnel connection https://silver-fern.trycloudflare.com",
+    fetch: async (url, init) => {
+      assert.equal(JSON.parse(init.body).shortId, "bbbbbb")
+      return new Response("", { status: ++registrations === 1 ? 503 : 200 })
+    },
+    sleep: async ms => { delays.push(ms) },
+  }
+  try {
+    await _internal.writeState(options, { enabled: true, shortId: "bbbbbb" })
+    const tunnel = await _internal.createTunnel("retry", gateway, options, dependencies)
+    assert.equal(tunnel.publicURL, "https://rbbbbbb.abc-tunnel.us")
+    assert.equal(launches, 2)
+    assert.equal(proxies, 1)
+    assert.equal(registrations, 2)
+    assert.deepEqual(delays, [2000, 2000])
+    assert.equal((await _internal.readState(options)).enabled, true)
+  } finally {
+    await _internal.stopTunnel("retry")
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test("cleans up a proxy and preserves the short address on a permanent startup failure", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "magpie-remote-fail-start-"))
   let killed = false
   let removedConfig = false
   try {
+    await _internal.writeState({ dataDir }, { enabled: true, shortId: "cccccc", pid: 32104 })
     await assert.rejects(() => _internal.createTunnel("failed-start", { port: 3452, key: "gateway-test", modelCount: 1 }, {
       dataDir,
       remoteKey: "remote-test",
@@ -574,10 +705,15 @@ test("cleans up a proxy if tunnel startup fails before cloudflared exists", asyn
         configPath: path.join(dataDir, "proxy-config.json"),
       }),
       resolveCloudflared: async () => { throw new Error("cloudflared install failed") },
+      sleep: async () => assert.fail("an install error is not transient"),
       unlink: async () => { removedConfig = true },
     }), /cloudflared install failed/)
     assert.equal(killed, true)
     assert.equal(removedConfig, true)
+    const state = await _internal.readState({ dataDir })
+    assert.equal(state.enabled, false)
+    assert.equal(state.pid, null)
+    assert.equal(state.shortId, "cccccc")
   } finally {
     await rm(dataDir, { recursive: true, force: true })
   }

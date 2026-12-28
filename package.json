@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-remote-tunnel",
-  "version": "0.2.8",
-  "description": "Manage remote access to a Magpie model gateway through a Cloudflare Quick Tunnel",
+  "version": "0.2.11",
+  "description": "Access your Magpie models from other devices through a Cloudflare Quick Tunnel. Choose which models to share and connect with a separate API key.",
   "author": {"name": "Rayree", "url": "https://github.com/Rayree"},
   "homepage": "https://github.com/Rayree/magpie-plugin-remote-tunnel#readme",
   "repository": {"type": "git", "url": "https://github.com/Rayree/magpie-plugin-remote-tunnel.git"},
@@ -14,7 +14,11 @@
   "scripts": {"test":"node --test test/*.test.mjs"},
   "magpie": {
     "name":"Magpie 远程透传",
-    "summary":{"en":"Expose this Magpie model gateway through a Cloudflare Quick Tunnel. Manage the tunnel on a dedicated page and connect with a separate remote API key.","zh":"通过 Cloudflare Quick Tunnel 远程连接这台 Magpie 的模型接口。在独立页面管理隧道，并使用单独的透传 Key 连接客户端。"},
+    "icon":"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iIzM0NzhlNSIgZD0iTTYuNzUgMTguNWE2IDYgMCAwIDEtMS41NS0xMS44QzYuMzYgNC4xMiA4Ljk0IDIuNSAxMS44IDIuNWMzLjcgMCA2LjY3IDIuNSA3LjMgNiAyLjQ1LjYyIDQuMTUgMi43NSA0LjE1IDUuMjVhLjg3NS44NzUgMCAwIDEtMS43NSAwYzAtMS44OS0xLjQyLTMuNDQtMy4yNS0zLjY2cS0uNjUtLjA4LS43NS0uNzljLS4zLTIuOS0yLjY4LTUuMDUtNS43LTUuMDUtMi4zOCAwLTQuNDYgMS40OC01LjE1IDMuNDdxLS4xNS40NC0uNzEuNThhNC4yNiA0LjI2IDAgMCAwIC44MSA4LjQ1Ljg3NS44NzUgMCAwIDEgMCAxLjc1Wk0xMC41IDE2Ljc1aDguMzlsLTIuNTQtMi41NGEuODc1Ljg3NSAwIDAgMSAxLjI0LTEuMjRMMjEuNjIgMTdhLjg4Ljg4IDAgMCAxIDAgMS4yNWwtNC4wMyA0LjAzYS44NzUuODc1IDAgMCAxLTEuMjQtMS4yNGwyLjU0LTIuNTRIMTAuNWEuODc1Ljg3NSAwIDAgMSAwLTEuNzVaIi8+PC9zdmc+",
+    "summary":{
+      "en":"Choose which models to share remotely. Copy the URL and a separate API key.",
+      "zh":"在手机或其他电脑上调用本机模型。可选择开放哪些模型，一键复制地址和独立 Key。"
+    },
     "page": {
       "title":"Remote Tunnel",
       "titles":{"zh":"远程透传","zh-TW":"遠程透傳"},
